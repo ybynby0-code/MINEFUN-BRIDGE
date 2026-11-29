@@ -1,0 +1,58 @@
+짱짱맨 GOG 프리셋 v1.2.5 패치
+=================================
+
+대상 원본: JJANGJANGMAN-GOG-PRESET-KOREAN-v1.2.4.txt
+목표: Bed Hide가 자동 감지한 침대뿐 아니라 사용자가 입력한 블록 ID도 숨기도록 확장.
+예: Extra Block IDs = 1 또는 1,2,3
+
+1) Userscript 헤더 버전 변경
+---------------------------------
+@version      1.2.4
+를
+@version      1.2.5
+로 변경.
+
+2) BedHideMod constructor 변경
+---------------------------------
+기존:
+super("Bed Hide", "Visuals", { "Hide Distance": 5, "Show Again Beyond": 8 });
+this.description = "Beds within ~5 blocks of you vanish on YOUR screen only (client-side look; the server and other players still see the bed). They come back when you walk away or turn the mod off.";
+
+변경:
+super("Bed Hide", "Visuals", {
+  "Hide Distance": 5,
+  "Show Again Beyond": 8,
+  "Extra Block IDs": ""
+});
+this.description = "Hides nearby beds and manually specified block IDs locally. Enter IDs separated by commas, spaces, or semicolons (example: 1 or 1,2,3). Blocks are restored when out of range or when the mod is disabled.";
+
+3) tick()의 자동 감지 직후 조정
+---------------------------------
+기존:
+if ((!this.ids || !this.ids.size) && now - this.idsTry > 1000) { this.idsTry = now; this.ids = NmEsp.ids(gw, /bed/i, /bedrock/i); }
+if (!this.ids || !this.ids.size) return;
+
+변경:
+if ((!this.ids || !this.ids.size) && now - this.idsTry > 1000) { this.idsTry = now; this.ids = NmEsp.ids(gw, /bed/i, /bedrock/i); }
+const targetIds = new Set(this.ids || []);
+const extraIds = String(this.options["Extra Block IDs"] || "")
+  .split(/[\\s,;]+/)
+  .map(v => Number(v.trim()))
+  .filter(v => Number.isInteger(v) && v > 0);
+extraIds.forEach(id => targetIds.add(id));
+if (!targetIds.size) return;
+
+4) 블록 ID 검사 변경
+---------------------------------
+기존:
+if (!(id > 0) || !this.ids.has(id)) continue;
+
+변경:
+if (!(id > 0) || !targetIds.has(id)) continue;
+
+참고
+---------------------------------
+- 숫자 ID만 허용하며 0 이하 값과 잘못된 입력은 무시.
+- 여러 ID는 쉼표, 공백, 세미콜론으로 구분 가능.
+- 이 패치는 코드 변경 지침이며 완성된 v1.2.5 userscript 파일은 아님.
+- Bed Hide의 setBlock 기반 로컬 표시 변경/복원 동작은 실제 MineFun 런타임에서 별도 확인이 필요함.
