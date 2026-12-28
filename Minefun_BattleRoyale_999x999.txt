@@ -22,6 +22,9 @@ const BR = {
   elapsed: 0,
   radius: 470,
   zoneStage: 0,
+  zonePhaseElapsed: 0,
+  zoneShrinkElapsed: 0,
+  zoneShrinkStart: 470,
   alive: new Set(),
   kills: {},
   deaths: {},
@@ -217,6 +220,9 @@ function beginMatch() {
   BR.elapsed = 0;
   BR.radius = 470;
   BR.zoneStage = 0;
+  BR.zonePhaseElapsed = 0;
+  BR.zoneShrinkElapsed = 0;
+  BR.zoneShrinkStart = 470;
   BR.alive = new Set(players.map(p => p.id));
   BR.kills = {};
   BR.deaths = {};
@@ -311,12 +317,20 @@ function zoneTick() {
   if (BR.state !== "MATCH") return;
   BR.elapsed++;
   const phase = ZONE_PHASES[BR.zoneStage];
-  if (phase && BR.elapsed > phase.wait) {
-    BR.radius = Math.max(25, BR.radius - (470 - phase.radius) / (phase.shrink * 1));
-    if (BR.radius <= phase.radius + 2) {
-      BR.radius = phase.radius;
-      BR.zoneStage++;
-      if (BR.zoneStage >= ZONE_PHASES.length) BR.zoneStage = ZONE_PHASES.length - 1;
+  if (phase) {
+    BR.zonePhaseElapsed++;
+    if (BR.zonePhaseElapsed > phase.wait) {
+      BR.zoneShrinkElapsed++;
+      const progress = Math.min(1, BR.zoneShrinkElapsed / phase.shrink);
+      BR.radius = BR.zoneShrinkStart + (phase.radius - BR.zoneShrinkStart) * progress;
+      if (progress >= 1) {
+        BR.radius = phase.radius;
+        BR.zoneStage++;
+        BR.zonePhaseElapsed = 0;
+        BR.zoneShrinkElapsed = 0;
+        BR.zoneShrinkStart = BR.radius;
+        if (BR.zoneStage >= ZONE_PHASES.length) BR.zoneStage = ZONE_PHASES.length - 1;
+      }
     }
   }
   for (const p of alivePlayers()) {
