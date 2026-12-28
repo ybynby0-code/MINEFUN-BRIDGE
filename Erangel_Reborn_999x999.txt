@@ -5,7 +5,7 @@
 
 const CFG = {
   min: -499, max: 499, sea: 58,
-  step: 8, batch: 18, delay: 1,
+  step: 8, batch: 3, delay: 1,
   blocks: {
     grass: 1, dirt: 2, stone: 466, gravel: 620,
     sand: 417, water: 106, road: 5,
@@ -16,6 +16,7 @@ const CFG = {
 };
 const B = CFG.blocks;
 let jobs = [], jobIndex = 0, started = false;
+let terrainX = CFG.min, terrainZ = CFG.min, terrainFinished = false, specialsQueued = false;
 const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
 function noise(x,z,s) {
   const gx=Math.floor(x/s), gz=Math.floor(z/s);
@@ -99,18 +100,22 @@ function forest(cx,cz,rx,rz,count,seed){
     if(riverDist(x,z)>20&&heightAt(x,z)>CFG.sea+3) tree(x,z,noise(i,seed,9)>.5);
   }
 }
-function terrain(){
-  // 넓은 지형 타일을 사용해 API 호출량을 억제
-  for(let z=CFG.min;z<=CFG.max;z+=CFG.step) for(let x=CFG.min;x<=CFG.max;x+=CFG.step){
-    const cx=x+CFG.step/2,cz=z+CFG.step/2,h=heightAt(cx,cz);
-    const edge=Math.min(499-Math.abs(cx),499-Math.abs(cz));
-    const sand=edge<20||riverDist(cx,cz)<12||Math.hypot(cx-205,cz+95)<45;
-    const top=sand?B.sand:B.grass;
-    fill(x,0,z,Math.min(499,x+CFG.step-1),Math.max(1,h-1),Math.min(499,z+CFG.step-1),B.dirt);
-    fill(x,h-3,z,Math.min(499,x+CFG.step-1),h-1,Math.min(499,z+CFG.step-1),B.dirt);
-    fill(x,h,z,Math.min(499,x+CFG.step-1),h,Math.min(499,z+CFG.step-1),top);
-    if(h<CFG.sea) fill(x,h+1,z,Math.min(499,x+CFG.step-1),CFG.sea,Math.min(499,z+CFG.step-1),B.water);
-  }
+function terrainTile(){
+  // tick당 타일 하나만 계산해 긴 중첩 반복문으로 인한 20ms 초과를 방지
+  if(terrainZ>CFG.max){terrainFinished=true;return;}
+  const x=terrainX,z=terrainZ;
+  const cx=x+CFG.step/2,cz=z+CFG.step/2,h=heightAt(cx,cz);
+  const edge=Math.min(499-Math.abs(cx),499-Math.abs(cz));
+  const sand=edge<20||riverDist(cx,cz)<12||Math.hypot(cx-205,cz+95)<45;
+  const top=sand?B.sand:B.grass;
+  const x2=Math.min(499,x+CFG.step-1),z2=Math.min(499,z+CFG.step-1);
+  fill(x,0,z,x2,Math.max(1,h-1),z2,B.dirt);
+  fill(x,h-3,z,x2,h-1,z2,B.dirt);
+  fill(x,h,z,x2,h,z2,top);
+  if(h<CFG.sea) fill(x,h+1,z,x2,CFG.sea,z2,B.water);
+  terrainX+=CFG.step;
+  if(terrainX>CFG.max){terrainX=CFG.min;terrainZ+=CFG.step;}
+  if(terrainZ>CFG.max) terrainFinished=true;
 }
 function specialLocations(){
   // 주요 랜드마크: 포친키, 야스나야, 조지폴, 밀타, 프리모르스크, 노보레프노예, 스탈버
@@ -153,12 +158,28 @@ function specialLocations(){
   api.createText3D({text:"ERANGEL REBORN",position:{x:-90,y:heightAt(-90,-35)+18,z:-35},color:"#FFFFFF",fontSize:5,billboard:true});
 }
 function runJobs(){
+  // 매 호출마다 지형 타일 하나만 생성하고, 블록 API 호출도 최대 3회로 제한
+  if(!terrainFinished) terrainTile();
   let n=0;
   while(jobIndex<jobs.length&&n<CFG.batch){jobs[jobIndex++]();n++;}
-  api.scoreboard.setLine(0,"WORLD BUILD "+Math.floor(jobIndex/jobs.length*100)+"%");
-  if(jobIndex<jobs.length){api.setTimeout(runJobs,CFG.delay);return;}
+  const totalTiles=Math.ceil((CFG.max-CFG.min+1)/CFG.step)**2;
+  const doneTiles=Math.min(totalTiles,Math.floor(((terrainZ-CFG.min)/CFG.step)*Math.ceil((CFG.max-CFG.min+1)/CFG.step)+(terrainX-CFG.min)/CFG.step));
+  api.scoreboard.setLine(0,terrainFinished?"PLACING DETAILS...":"TERRAIN "+Math.floor(doneTiles/totalTiles*100)+"%");
+  if(!terrainFinished||jobIndex<jobs.length){api.setTimeout(runJobs,CFG.delay);return;}
+  if(!specialsQueued){
+    specialsQueued=true;
+    specialLocations();
+    jobIndex=0;
+    api.setTimeout(runSpecialJobs,CFG.delay);
+    return;
+  }
+}
+function runSpecialJobs(){
+  let n=0;
+  while(jobIndex<jobs.length&&n<CFG.batch){jobs[jobIndex++]();n++;}
+  api.scoreboard.setLine(0,"DETAILS "+Math.floor(jobIndex/Math.max(1,jobs.length)*100)+"%");
+  if(jobIndex<jobs.length){api.setTimeout(runSpecialJobs,CFG.delay);return;}
   jobs=[];
-  specialLocations();
   api.scoreboard.setLine(0,"ERANGEL REBORN READY");
   api.sendTitle("ERANGEL REBORN","999 x 999 MAP COMPLETE",0x55CCFF);
   api.log("[ERANGEL] map generation complete. Jobs: "+jobIndex);
@@ -170,7 +191,8 @@ function start(){
   api.setCloudsEnabled(true);api.setSkybox("Sky_Toon5");api.setEnvironmentLight(1);
   api.setDeathLine(-20);api.scoreboard.setTitle("ERANGEL REBORN 999");
   api.sendTitle("ERANGEL REBORN","GENERATING NEW WORLD",0x55CCFF);
-  terrain();runJobs();
+  terrainX=CFG.min;terrainZ=CFG.min;terrainFinished=false;specialsQueued=false;
+  jobs=[];jobIndex=0;runJobs();
 }
 api.on("chat",(player,message)=>{
   if(typeof message==="string"&&message.trim().toLowerCase()==="/erangelbuild"){
