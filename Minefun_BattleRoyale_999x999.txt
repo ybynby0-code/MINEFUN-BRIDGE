@@ -32,7 +32,11 @@ const BR = {
   lootTimer: 0,
   supplyTimer: 0,
   winner: null,
-  tick: 0
+  tick: 0,
+  plane: { active:false, x:-470, z:0, y:180, speed:2.6 },
+  passengers: new Set(),
+  falling: new Set(),
+  parachutes: new Set()
 };
 
 const GUNS = [1141,1143,1144,1145,1146,1147,1148,1149,1150,1151,1153,1155,1156,1157,1158,1161,1163,1164,1167,1168,1169];
@@ -195,6 +199,72 @@ function spawnSupply() {
   api.createText3D({ text:"SUPPLY DROP", position:{x:pos.x,y:pos.y+3,z:pos.z}, color:"#ffcf33", fontSize:2, billboard:true, lifetimeMs:12000 });
   api.chat.sendMessage(2, "보급품 투하! 대략 좌표 X:" + pos.x + " Z:" + pos.z);
 }
+
+function startPlanePhase(players) {
+  BR.plane = { active:true, x:-470, z:0, y:180, speed:2.6 };
+  BR.passengers = new Set(players.map(p => p.id));
+  BR.falling.clear();
+  BR.parachutes.clear();
+  for (const p of players) {
+    p.setGravity(1);
+    p.setMoveSpeed(4.5);
+    p.setPosition(BR.plane.x, BR.plane.y, BR.plane.z);
+    p.setActionBar("수송기 탑승 | /br jump 로 강하");
+  }
+  api.chat.sendMessage(2, "수송기 출발! /br jump 로 원하는 지점에서 강하하세요.");
+}
+function jumpFromPlane(p) {
+  if (BR.state !== "MATCH" || !BR.passengers.has(p.id)) {
+    msg(p, "현재 수송기에 탑승 중이 아닙니다.");
+    return;
+  }
+  BR.passengers.delete(p.id);
+  BR.falling.add(p.id);
+  p.setPosition(BR.plane.x, BR.plane.y - 2, BR.plane.z);
+  p.setGravity(0.42);
+  p.setMoveSpeed(4.5);
+  p.setActionBar("강하 중 | /br chute 로 낙하산 전개");
+  msg(p, "강하 시작!");
+}
+function deployParachute(p) {
+  if (BR.state !== "MATCH" || !BR.falling.has(p.id) || BR.parachutes.has(p.id)) {
+    msg(p, "낙하산을 펼칠 수 없는 상태입니다.");
+    return;
+  }
+  BR.parachutes.add(p.id);
+  p.setGravity(0.12);
+  p.setMoveSpeed(3.2);
+  p.setActionBar("낙하산 전개 | 천천히 하강합니다.");
+  msg(p, "낙하산 전개 완료!");
+}
+function tickPlaneAndParachutes() {
+  if (BR.state !== "MATCH") return;
+  if (BR.plane.active) {
+    BR.plane.x += BR.plane.speed;
+    for (const [, p] of api.players) {
+      if (BR.passengers.has(p.id) && p.isAlive()) {
+        p.setPosition(BR.plane.x, BR.plane.y, BR.plane.z);
+        p.setActionBar("수송기 이동 중 | X " + Math.floor(BR.plane.x) + " | /br jump");
+      }
+    }
+    if (BR.tick % 10 === 0) {
+      api.createText3D({ text:"BATTLE BUS", position:{x:BR.plane.x,y:BR.plane.y+5,z:BR.plane.z}, color:"#e8f2ff", fontSize:3, billboard:true, lifetimeMs:900 });
+    }
+    if (BR.plane.x >= 470) {
+      BR.plane.active = false;
+      for (const [, p] of api.players) if (BR.passengers.has(p.id)) jumpFromPlane(p);
+      api.chat.sendMessage(2, "수송기 경로 종료: 남은 탑승자가 자동 강하했습니다.");
+    }
+  }
+  if (BR.tick % 20 === 0) {
+    for (const id of BR.parachutes) {
+      const p = api.players.get(id);
+      if (p && p.isAlive()) {
+        api.createText3D({ text:"PARACHUTE", position:{x:p.position.x,y:p.position.y+3,z:p.position.z}, color:"#ffffff", fontSize:2, billboard:true, lifetimeMs:1100 });
+      }
+    }
+  }
+}
 function startMatch(byPlayer) {
   if (BR.state !== "LOBBY") { if (byPlayer) msg(byPlayer, "이미 시작된 경기입니다."); return; }
   if (api.players.size < 2) { if (byPlayer) msg(byPlayer, "최소 2명이 필요합니다."); return; }
@@ -229,6 +299,7 @@ function beginMatch() {
   BR.winner = null;
   makeTeams(players);
   for (const p of players) configurePlayer(p);
+  startPlanePhase(players);
   api.setGameOption("pvp", true);
   api.setGameOption("damage", true);
   api.setGameOption("fallDamage", true);
@@ -270,6 +341,10 @@ function endMatch(winner) {
     BR.state = "LOBBY";
     BR.alive.clear();
     BR.teams = {};
+    BR.plane.active = false;
+    BR.passengers.clear();
+    BR.falling.clear();
+    BR.parachutes.clear();
     BR.radius = 470;
     for (const [, p] of api.players) {
       clearPlayerUI(p);
@@ -347,8 +422,12 @@ function zoneTick() {
 function handleCommand(p, raw) {
   const parts = raw.trim().split(/\s+/);
   const cmd = (parts[1] || "help").toLowerCase();
-  if (cmd === "help") {
-    msg(p, "/br start | solo | duo | squad | status | drop | features");
+  if (cmd === "jump") {
+    jumpFromPlane(p);
+  } else if (cmd === "chute" || cmd === "parachute") {
+    deployParachute(p);
+  } else if (cmd === "help") {
+    msg(p, "/br start | solo | duo | squad | status | drop | jump | chute | features");
     msg(p, "시작은 방장만 가능. 경기 중 자기장 밖에서는 피해를 받습니다.");
   } else if (cmd === "start") {
     if (!p.isGameOwner()) { msg(p, "방장만 경기를 시작할 수 있습니다."); return; }
@@ -440,6 +519,7 @@ api.on("buttonClick", function(p, buttonId) {
 });
 api.on("tick", function() {
   BR.tick++;
+  if (BR.state === "MATCH") tickPlaneAndParachutes();
   if (BR.state === "MATCH" && BR.tick % 20 === 0) zoneTick();
   if (BR.state === "MATCH" && BR.tick % 120 === 0) {
     const pos = randomPosition();
@@ -447,4 +527,6 @@ api.on("tick", function() {
   }
 });
 
-api.log("[BR999] loaded. Map bounds: -499..499. Commands: /br help");
+// BR_PLANE_PARACHUTE_V1
+// Scripted transport route and gravity-reduction parachute glide.
+api.log("[BR999] loaded. Plane + parachute simulation enabled. Commands: /br help");
