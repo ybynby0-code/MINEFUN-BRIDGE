@@ -5,7 +5,7 @@
 
 const CFG = {
   min: -499, max: 499, sea: 58,
-  step: 8, batch: 3, delay: 1,
+  step: 16, batch: 1, delay: 100,
   blocks: {
     grass: 1, dirt: 2, stone: 466, gravel: 620,
     sand: 417, water: 106, road: 5,
@@ -17,6 +17,7 @@ const CFG = {
 const B = CFG.blocks;
 let jobs = [], jobIndex = 0, started = false;
 let terrainX = CFG.min, terrainZ = CFG.min, terrainFinished = false, specialsQueued = false;
+let specialTasks = [], specialTaskIndex = 0;
 const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
 function noise(x,z,s) {
   const gx=Math.floor(x/s), gz=Math.floor(z/s);
@@ -109,8 +110,8 @@ function terrainTile(){
   const sand=edge<20||riverDist(cx,cz)<12||Math.hypot(cx-205,cz+95)<45;
   const top=sand?B.sand:B.grass;
   const x2=Math.min(499,x+CFG.step-1),z2=Math.min(499,z+CFG.step-1);
+  // 한 타일당 기본 지층 1회 + 표면 1회, 바닷물은 필요한 곳에만 추가
   fill(x,0,z,x2,Math.max(1,h-1),z2,B.dirt);
-  fill(x,h-3,z,x2,h-1,z2,B.dirt);
   fill(x,h,z,x2,h,z2,top);
   if(h<CFG.sea) fill(x,h+1,z,x2,CFG.sea,z2,B.water);
   terrainX+=CFG.step;
@@ -118,71 +119,117 @@ function terrainTile(){
   if(terrainZ>CFG.max) terrainFinished=true;
 }
 function specialLocations(){
-  // 주요 랜드마크: 포친키, 야스나야, 조지폴, 밀타, 프리모르스크, 노보레프노예, 스탈버
-  town(-90,-35,58,48,true);
-  town(300,55,52,44,true);
-  town(-330,180,42,36,false);
-  town(150,-270,40,34,false);
-  town(-260,-260,34,30,false);
-  town(350,-280,32,28,false);
-  town(15,300,30,28,false);
-  // 군사기지와 격납고/관제탑
-  const bx=255,bz=-70,by=heightAt(bx,bz)+1;
-  fill(bx-58,by,bz-48,bx+58,by,bz+48,B.gravel);
-  building(bx-24,bz,32,24,3,1); building(bx+24,bz,32,24,3,1);
-  building(bx,bz-30,11,11,6,1);
-  for(let x=bx-60;x<=bx+60;x+=4){block(x,by+1,bz-50,B.fence);block(x,by+1,bz+50,B.fence);}
-  for(let z=bz-48;z<=bz+48;z+=4){block(bx-60,by+1,z,B.fence);block(bx+60,by+1,z,B.fence);}
-  // 강을 건너는 다리 3곳
-  for(const p of [[-115,-45],[35,48],[190,112]]){
-    const x=p[0],z=p[1],y=heightAt(x,z)+2;
-    fill(x-10,y,z-4,x+10,y,z+4,B.road);
-    fill(x-10,y-2,z-4,x-8,y-1,z+4,B.stone);
-    fill(x+8,y-2,z-4,x+10,y-1,z+4,B.stone);
-  }
-  // 도시를 연결하는 간선도로
-  segment(-90,-35,300,55,2); segment(-90,-35,-330,180,2);
-  segment(-90,-35,150,-270,2); segment(-90,-35,-260,-260,2);
-  segment(300,55,350,-280,2); segment(300,55,255,-70,2);
-  segment(15,300,-330,180,1); segment(15,300,300,55,1);
-  // 숲 지대
-  forest(-420,330,65,80,100,11); forest(-390,-300,70,65,90,21);
-  forest(80,180,75,70,100,31); forest(410,360,55,75,80,41);
-  forest(390,-80,55,65,70,51); forest(-30,-420,65,45,60,61);
-  // 산악 능선 바위
-  for(let i=0;i<110;i++){
-    const x=Math.round((noise(i,31,13)*2-1)*470),z=Math.round((noise(i,77,17)*2-1)*470);
-    if(heightAt(x,z)>96) block(x,heightAt(x,z)+1,z,B.stone);
-  }
+  // 구조물 생성 준비 자체도 작은 작업 단위로 분할한다.
+  specialTasks = [
+    ()=>town(-90,-35,58,48,true),
+    ()=>town(300,55,52,44,true),
+    ()=>town(-330,180,42,36,false),
+    ()=>town(150,-270,40,34,false),
+    ()=>town(-260,-260,34,30,false),
+    ()=>town(350,-280,32,28,false),
+    ()=>town(15,300,30,28,false),
+    ()=>militaryBase(),
+    ()=>bridge(-115,-45),
+    ()=>bridge(35,48),
+    ()=>bridge(190,112),
+    ()=>segment(-90,-35,300,55,2),
+    ()=>segment(-90,-35,-330,180,2),
+    ()=>segment(-90,-35,150,-270,2),
+    ()=>segment(-90,-35,-260,-260,2),
+    ()=>segment(300,55,350,-280,2),
+    ()=>segment(300,55,255,-70,2),
+    ()=>segment(15,300,-330,180,1),
+    ()=>segment(15,300,300,55,1),
+    ...forestTasks(-420,330,65,80,100,11),
+    ...forestTasks(-390,-300,70,65,90,21),
+    ...forestTasks(80,180,75,70,100,31),
+    ...forestTasks(410,360,55,75,80,41),
+    ...forestTasks(390,-80,55,65,70,51),
+    ...forestTasks(-30,-420,65,45,60,61),
+    ...rockTasks(110)
+  ];
+  specialTaskIndex=0;
   api.setSpawnPoint(-90,heightAt(-90,-35)+3,-35);
   api.createText3D({text:"ERANGEL REBORN",position:{x:-90,y:heightAt(-90,-35)+18,z:-35},color:"#FFFFFF",fontSize:5,billboard:true});
 }
+function militaryBase(){
+  const bx=255,bz=-70,by=heightAt(bx,bz)+1;
+  fill(bx-58,by,bz-48,bx+58,by,bz+48,B.gravel);
+  building(bx-24,bz,32,24,3,1);
+  building(bx+24,bz,32,24,3,1);
+  building(bx,bz-30,11,11,6,1);
+  for(let x=bx-60;x<=bx+60;x+=8){block(x,by+1,bz-50,B.fence);block(x,by+1,bz+50,B.fence);}
+  for(let z=bz-48;z<=bz+48;z+=8){block(bx-60,by+1,z,B.fence);block(bx+60,by+1,z,B.fence);}
+}
+function bridge(x,z){
+  const y=heightAt(x,z)+2;
+  fill(x-10,y,z-4,x+10,y,z+4,B.road);
+  fill(x-10,y-2,z-4,x-8,y-1,z+4,B.stone);
+  fill(x+8,y-2,z-4,x+10,y-1,z+4,B.stone);
+}
+function forestTasks(cx,cz,rx,rz,count,seed){
+  const tasks=[];
+  for(let base=0;base<count;base+=8){
+    const from=base,to=Math.min(count,base+8);
+    tasks.push(()=>forestRange(cx,cz,rx,rz,from,to,seed));
+  }
+  return tasks;
+}
+function forestRange(cx,cz,rx,rz,from,to,seed){
+  for(let i=from;i<to;i++){
+    const x=Math.round(cx+(noise(i+seed,cx,17)*2-1)*rx);
+    const z=Math.round(cz+(noise(i+seed+700,cz,19)*2-1)*rz);
+    if(riverDist(x,z)>20&&heightAt(x,z)>CFG.sea+3) tree(x,z,noise(i,seed,9)>.5);
+  }
+}
+function rockTasks(count){
+  const tasks=[];
+  for(let base=0;base<count;base+=8){
+    const from=base,to=Math.min(count,base+8);
+    tasks.push(()=>rockRange(from,to));
+  }
+  return tasks;
+}
+function rockRange(from,to){
+  for(let i=from;i<to;i++){
+    const x=Math.round((noise(i,31,13)*2-1)*470),z=Math.round((noise(i,77,17)*2-1)*470);
+    if(heightAt(x,z)>96) block(x,heightAt(x,z)+1,z,B.stone);
+  }
+}
 function runJobs(){
-  // 매 호출마다 지형 타일 하나만 생성하고, 블록 API 호출도 최대 3회로 제한
   if(!terrainFinished) terrainTile();
-  let n=0;
-  while(jobIndex<jobs.length&&n<CFG.batch){jobs[jobIndex++]();n++;}
+  // tick당 블록 API 호출은 최대 1회
+  if(jobIndex<jobs.length){jobs[jobIndex++]();}
   const totalTiles=Math.ceil((CFG.max-CFG.min+1)/CFG.step)**2;
-  const doneTiles=Math.min(totalTiles,Math.floor(((terrainZ-CFG.min)/CFG.step)*Math.ceil((CFG.max-CFG.min+1)/CFG.step)+(terrainX-CFG.min)/CFG.step));
-  api.scoreboard.setLine(0,terrainFinished?"PLACING DETAILS...":"TERRAIN "+Math.floor(doneTiles/totalTiles*100)+"%");
+  const columns=Math.ceil((CFG.max-CFG.min+1)/CFG.step);
+  const doneTiles=Math.min(totalTiles,Math.floor(((terrainZ-CFG.min)/CFG.step)*columns+(terrainX-CFG.min)/CFG.step));
+  if(doneTiles%64===0) api.scoreboard.setLine(0,terrainFinished?"PREPARING DETAILS":"TERRAIN "+Math.floor(doneTiles/totalTiles*100)+"%");
   if(!terrainFinished||jobIndex<jobs.length){api.setTimeout(runJobs,CFG.delay);return;}
+  jobs=[];
   if(!specialsQueued){
     specialsQueued=true;
     specialLocations();
+    api.setTimeout(runSpecialJobs,CFG.delay);
+  }
+}
+function runSpecialJobs(){
+  // 한 번의 실행에서는 작업 준비 함수 하나 또는 블록 변경 하나만 수행
+  if(jobIndex<jobs.length){
+    jobs[jobIndex++]();
+    api.setTimeout(runSpecialJobs,CFG.delay);
+    return;
+  }
+  if(specialTaskIndex<specialTasks.length){
+    specialTasks[specialTaskIndex++]();
     jobIndex=0;
     api.setTimeout(runSpecialJobs,CFG.delay);
     return;
   }
-}
-function runSpecialJobs(){
-  let n=0;
-  while(jobIndex<jobs.length&&n<CFG.batch){jobs[jobIndex++]();n++;}
-  api.scoreboard.setLine(0,"DETAILS "+Math.floor(jobIndex/Math.max(1,jobs.length)*100)+"%");
-  if(jobIndex<jobs.length){api.setTimeout(runSpecialJobs,CFG.delay);return;}
   jobs=[];
+  specialTasks=[];
   api.scoreboard.setLine(0,"ERANGEL REBORN READY");
   api.sendTitle("ERANGEL REBORN","999 x 999 MAP COMPLETE",0x55CCFF);
-  api.log("[ERANGEL] map generation complete. Jobs: "+jobIndex);
+  api.log("[ERANGEL] map generation complete.");
 }
 function start(){
   if(started||api.storage.get("erangel_reborn_999_started")){api.chat.sendMessage(2,"맵 생성이 이미 시작되었거나 완료된 월드입니다.");return;}
@@ -192,7 +239,7 @@ function start(){
   api.setDeathLine(-20);api.scoreboard.setTitle("ERANGEL REBORN 999");
   api.sendTitle("ERANGEL REBORN","GENERATING NEW WORLD",0x55CCFF);
   terrainX=CFG.min;terrainZ=CFG.min;terrainFinished=false;specialsQueued=false;
-  jobs=[];jobIndex=0;runJobs();
+  jobs=[];jobIndex=0;specialTasks=[];specialTaskIndex=0;runJobs();
 }
 api.on("chat",(player,message)=>{
   if(typeof message==="string"&&message.trim().toLowerCase()==="/erangelbuild"){
