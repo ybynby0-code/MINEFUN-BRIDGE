@@ -1,0 +1,214 @@
+/*
+ * MINEFUN ERANGEL-STYLE TERRAIN GENERATOR 999x999
+ * One-time procedural map builder for the Minefun custom-game editor.
+ *
+ * IMPORTANT:
+ * - Creates an original Erangel-inspired island layout, not a byte-for-byte PUBG map.
+ * - Uses api.setBlock(x,y,z,blockId); keep this as a separate one-time build script.
+ * - Run it in an EMPTY / dedicated map before installing the Battle Royale match script.
+ * - Generates one terrain surface block per X/Z column plus sparse trees, rocks and POI structures.
+ * - At 125 blocks/tick, the 998,001-column terrain pass takes about 6m40s at 20 ticks/sec,
+ *   plus structures. Do not restart the script while it is building.
+ *
+ * Minefun API limits from the supplied reference: setBlock up to 5,000/tick;
+ * queued build limits are lower, so this generator intentionally targets 125/tick.
+ */
+
+const TERRAIN = {
+  min: -499, max: 499,
+  sea: 18,
+  baseY: 18,
+  cursor: 0,
+  total: 999 * 999,
+  perTick: 125,
+  built: 0,
+  running: true,
+  phase: "terrain",
+  structures: [],
+  structureCursor: 0,
+  treeCursor: 0,
+  rockCursor: 0,
+  seed: 84721
+};
+
+// Common numeric block IDs used by the map palette.
+const B = {
+  grass: 2, dirt: 3, stone: 1, sand: 12, water: 9,
+  log: 17, leaves: 18, planks: 5, glass: 20,
+  brick: 45, stoneBrick: 98, cobble: 4, gravel: 13
+};
+
+function hash2(x,z) {
+  let n = (x * 374761393 + z * 668265263 + TERRAIN.seed * 1442695041) | 0;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+function smooth(t) { return t*t*(3-2*t); }
+function valueNoise(x,z,scale) {
+  const gx = Math.floor(x/scale), gz = Math.floor(z/scale);
+  const tx = smooth((x/scale)-gx), tz = smooth((z/scale)-gz);
+  const a = hash2(gx*scale,gz*scale);
+  const b = hash2((gx+1)*scale,gz*scale);
+  const c = hash2(gx*scale,(gz+1)*scale);
+  const d = hash2((gx+1)*scale,(gz+1)*scale);
+  const ab = a+(b-a)*tx, cd = c+(d-c)*tx;
+  return ab+(cd-ab)*tz;
+}
+function heightAt(x,z) {
+  const broad = valueNoise(x,z,190);
+  const medium = valueNoise(x+71,z-29,75);
+  const fine = valueNoise(x-13,z+83,28);
+  const island = Math.sqrt(x*x+z*z);
+  const coast = Math.max(0, Math.min(1, (470-island)/105));
+  const ridge = Math.max(0, broad*0.62 + medium*0.28 + fine*0.10);
+  return Math.floor(TERRAIN.sea + 2 + coast*(5 + ridge*39));
+}
+function terrainBlock(x,z,y) {
+  const h = heightAt(x,z);
+  const coastNoise = valueNoise(x+300,z-500,34);
+  if (h <= TERRAIN.sea+3 && coastNoise > 0.28) return B.sand;
+  if (h >= 48 && valueNoise(x-80,z+20,52) > 0.66) return B.stone;
+  if (valueNoise(x+15,z-15,95) < 0.12) return B.gravel;
+  return B.grass;
+}
+function setSafe(x,y,z,id) {
+  if (x < TERRAIN.min || x > TERRAIN.max || z < TERRAIN.min || z > TERRAIN.max) return;
+  api.setBlock(x,y,z,id);
+}
+function buildTerrainColumn(index) {
+  const x = TERRAIN.min + (index % 999);
+  const z = TERRAIN.min + Math.floor(index / 999);
+  const h = heightAt(x,z);
+  const top = terrainBlock(x,z,h);
+  setSafe(x,h,z,top);
+  // A thin exposed cliff/shore accent creates visible contour without a massive block fill.
+  if (h > TERRAIN.sea+5 && hash2(x+9,z-4) > 0.985) {
+    setSafe(x,h-1,z,B.stone);
+  }
+}
+function makePoi(name,x,z,kind) {
+  TERRAIN.structures.push({name,x,z,kind});
+}
+makePoi("GEORGOPOL", -365,-345,"town");
+makePoi("ROZHOK", -45,-85,"town");
+makePoi("SCHOOL", 5,-75,"school");
+makePoi("POCHINKI", -80,180,"town");
+makePoi("Mylta", 330,260,"town");
+makePoi("PRIMORSK", -390,350,"town");
+makePoi("YASNAYA", 230,-240,"town");
+makePoi("SEVERNY", 90,-405,"town");
+makePoi("MILITARY BASE", 55,410,"base");
+makePoi("NOVOREPNOYE", 390,390,"port");
+makePoi("HOSPITAL", -150,-125,"hospital");
+makePoi("POWER PLANT", 260,40,"industrial");
+makePoi("QUARRY", -260,90,"industrial");
+makePoi("AIRFIELD", 0,-390,"airfield");
+makePoi("MANSION", 185,-90,"compound");
+makePoi("PRISON", 115,205,"compound");
+
+function buildHouse(x,z,w,d,h,industrial) {
+  const ground = heightAt(x,z);
+  const wall = industrial ? B.stoneBrick : B.brick;
+  const floor = industrial ? B.cobble : B.planks;
+  for (let dx=0; dx<w; dx++) for (let dz=0; dz<d; dz++) {
+    setSafe(x+dx,ground+1,z+dz,floor);
+    for (let dy=2; dy<=h; dy++) {
+      if (dx===0 || dz===0 || dx===w-1 || dz===d-1) {
+        const window = dy===3 && ((dx===Math.floor(w/2)) || (dz===Math.floor(d/2)));
+        setSafe(x+dx,ground+dy,z+dz,window ? B.glass : wall);
+      }
+    }
+  }
+  for (let dx=0; dx<w; dx++) for (let dz=0; dz<d; dz++) {
+    setSafe(x+dx,ground+h+1,z+dz,industrial ? B.stoneBrick : B.planks);
+  }
+  // Door opening.
+  setSafe(x+Math.floor(w/2),ground+2,z,B.air || 0);
+  setSafe(x+Math.floor(w/2),ground+3,z,B.air || 0);
+}
+function buildPoi(poi) {
+  const x=poi.x, z=poi.z, industrial=poi.kind==="industrial" || poi.kind==="base" || poi.kind==="port";
+  const count = poi.kind==="town" ? 4 : poi.kind==="airfield" ? 5 : 2;
+  for (let i=0;i<count;i++) {
+    const ox=(i%2)*13 + (i===2?5:0);
+    const oz=Math.floor(i/2)*13;
+    const w=industrial?9:7, d=industrial?8:7, h=industrial?6:5;
+    buildHouse(x+ox,z+oz,w,d,h,industrial);
+  }
+  api.createText3D({text:poi.name,position:{x:x,y:heightAt(x,z)+12,z:z},color:"#f5e7b2",fontSize:3,billboard:true,lifetimeMs:3600000});
+}
+function buildTreeAt(x,z) {
+  const y=heightAt(x,z);
+  if (y <= TERRAIN.sea+4 || hash2(x,z)<0.54) return;
+  const trunk=3+Math.floor(hash2(x+1,z+3)*3);
+  for(let i=1;i<=trunk;i++) setSafe(x,y+i,z,B.log);
+  for(let dx=-2;dx<=2;dx++) for(let dz=-2;dz<=2;dz++) {
+    for(let dy=trunk-1;dy<=trunk+2;dy++) {
+      if(Math.abs(dx)+Math.abs(dz)+(dy===trunk+2?1:0)<=4 && hash2(x+dx*7,z+dz*11+dy)>0.08)
+        setSafe(x+dx,y+dy,z+dz,B.leaves);
+    }
+  }
+}
+function buildRockAt(x,z) {
+  const y=heightAt(x,z);
+  if (y <= TERRAIN.sea+5 || hash2(x+51,z-7)<0.992) return;
+  const r=1+Math.floor(hash2(x,z+9)*2);
+  for(let dx=-r;dx<=r;dx++) for(let dz=-r;dz<=r;dz++)
+    if(dx*dx+dz*dz<=r*r+1) setSafe(x+dx,y+1,z+dz,B.stone);
+}
+function processBatch() {
+  if (!TERRAIN.running) return;
+  let budget=TERRAIN.perTick;
+  while(budget>0 && TERRAIN.phase==="terrain" && TERRAIN.cursor<TERRAIN.total) {
+    buildTerrainColumn(TERRAIN.cursor++);
+    TERRAIN.built++; budget--;
+  }
+  if(TERRAIN.cursor>=TERRAIN.total && TERRAIN.phase==="terrain") {
+    TERRAIN.phase="poi";
+    api.chat.sendMessage(2,"지형 표면 생성 완료. 도시와 건물 생성 중...");
+  }
+  while(budget>0 && TERRAIN.phase==="poi" && TERRAIN.structureCursor<TERRAIN.structures.length) {
+    buildPoi(TERRAIN.structures[TERRAIN.structureCursor++]);
+    budget=Math.max(0,budget-110);
+  }
+  if(TERRAIN.phase==="poi" && TERRAIN.structureCursor>=TERRAIN.structures.length) {
+    TERRAIN.phase="foliage";
+    api.chat.sendMessage(2,"주요 도시 생성 완료. 숲과 바위 생성 중...");
+  }
+  while(budget>0 && TERRAIN.phase==="foliage" && TERRAIN.treeCursor<30000) {
+    const x=TERRAIN.min+Math.floor(hash2(TERRAIN.treeCursor,77)*999);
+    const z=TERRAIN.min+Math.floor(hash2(99,TERRAIN.treeCursor)*999);
+    buildTreeAt(x,z);
+    TERRAIN.treeCursor++; budget--;
+  }
+  while(budget>0 && TERRAIN.phase==="foliage" && TERRAIN.rockCursor<7000) {
+    const x=TERRAIN.min+Math.floor(hash2(TERRAIN.rockCursor,177)*999);
+    const z=TERRAIN.min+Math.floor(hash2(199,TERRAIN.rockCursor)*999);
+    buildRockAt(x,z);
+    TERRAIN.rockCursor++; budget--;
+  }
+  if(TERRAIN.phase==="foliage" && TERRAIN.treeCursor>=30000 && TERRAIN.rockCursor>=7000) {
+    TERRAIN.phase="done";
+    TERRAIN.running=false;
+    api.chat.sendMessage(2,"에란겔 스타일 999x999 지형 생성 완료!");
+    api.log("[ERANGEL TERRAIN] complete");
+  }
+  if(TERRAIN.cursor%25000===0) {
+    api.chat.sendMessage(2,"지형 진행: "+Math.floor(TERRAIN.cursor/TERRAIN.total*100)+"%");
+  }
+}
+api.on("tick",function(){
+  if(TERRAIN.running && TERRAIN.phase!=="done") processBatch();
+});
+api.on("chat",function(p,message,cancel){
+  const m=message.trim().toLowerCase();
+  if(m==="/terrain status") {
+    cancel();
+    p.sendMessage(2,"Terrain "+TERRAIN.phase+" | columns "+TERRAIN.cursor+"/"+TERRAIN.total+" | POI "+TERRAIN.structureCursor+"/"+TERRAIN.structures.length);
+  } else if(m==="/terrain pause") {
+    cancel(); TERRAIN.running=false; p.sendMessage(2,"지형 생성 일시정지");
+  } else if(m==="/terrain resume") {
+    cancel(); if(TERRAIN.phase!=="done") TERRAIN.running=true; p.sendMessage(2,"지형 생성 재개");
+  }
+});
+api.log("[ERANGEL TERRAIN] started; /terrain status, /terrain pause, /terrain resume");
