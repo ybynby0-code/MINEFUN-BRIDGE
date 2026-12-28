@@ -3,7 +3,7 @@
  * Minefun Custom Mode script — API-only implementation
  * Install: paste this entire file into the Minefun Custom Mode script editor.
  *
- * Map footprint: X/Z -499..499 (999 x 999 coordinates).
+ * Map footprint: X/Z -499..499 (999 x 999 coordinates).\n * Install Erangel_999 terrain scripts to populate this footprint before play.
  * This script applies a logical play boundary to the existing world. It does NOT
  * generate 998,001 terrain columns; use a prepared terrain/schematic for that.
  *
@@ -14,7 +14,7 @@
 
 const BR = {
   min: -499, max: 499,
-  lobby: { x: 0, y: 30, z: 0 },
+  lobby: { x: 0, y: 72, z: 0 },
   state: "LOBBY",
   mode: "SOLO",
   countdown: 0,
@@ -33,7 +33,7 @@ const BR = {
   supplyTimer: 0,
   winner: null,
   tick: 0,
-  plane: { active:false, x:-470, z:0, y:180, speed:2.6 },
+  plane: { active:false, x:-470, z:0, y:300, speed:2.6 },
   passengers: new Set(),
   falling: new Set(),
   parachutes: new Set()
@@ -201,7 +201,7 @@ function spawnSupply() {
 }
 
 function startPlanePhase(players) {
-  BR.plane = { active:true, x:-470, z:0, y:180, speed:2.6 };
+  BR.plane = { active:true, x:-470, z:0, y:300, speed:2.6 };
   BR.passengers = new Set(players.map(p => p.id));
   BR.falling.clear();
   BR.parachutes.clear();
