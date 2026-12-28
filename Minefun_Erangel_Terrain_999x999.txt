@@ -179,13 +179,13 @@ function processBatch() {
     const x=TERRAIN.min+Math.floor(hash2(TERRAIN.treeCursor,77)*999);
     const z=TERRAIN.min+Math.floor(hash2(99,TERRAIN.treeCursor)*999);
     buildTreeAt(x,z);
-    TERRAIN.treeCursor++; budget--;
+    TERRAIN.treeCursor++; budget-=32; // tree writes multiple blocks; keep below per-tick block cap
   }
   while(budget>0 && TERRAIN.phase==="foliage" && TERRAIN.rockCursor<7000) {
     const x=TERRAIN.min+Math.floor(hash2(TERRAIN.rockCursor,177)*999);
     const z=TERRAIN.min+Math.floor(hash2(199,TERRAIN.rockCursor)*999);
     buildRockAt(x,z);
-    TERRAIN.rockCursor++; budget--;
+    TERRAIN.rockCursor++; budget-=9; // rock cluster writes up to 9 blocks
   }
   if(TERRAIN.phase==="foliage" && TERRAIN.treeCursor>=30000 && TERRAIN.rockCursor>=7000) {
     TERRAIN.phase="done";
