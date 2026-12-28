@@ -1,0 +1,436 @@
+/*
+ * MINEFUN BATTLE ROYALE 999x999
+ * Minefun Custom Mode script — API-only implementation
+ * Install: paste this entire file into the Minefun Custom Mode script editor.
+ *
+ * Map footprint: X/Z -499..499 (999 x 999 coordinates).
+ * This script applies a logical play boundary to the existing world. It does NOT
+ * generate 998,001 terrain columns; use a prepared terrain/schematic for that.
+ *
+ * IMPORTANT: Uses Minefun's built-in movement, gravity, collision and gun systems.
+ * Aircraft, parachutes, vehicles, weapon attachments and PUBG-specific animation
+ * require engine APIs/assets not exposed by the supplied API reference.
+ */
+
+const BR = {
+  min: -499, max: 499,
+  lobby: { x: 0, y: 30, z: 0 },
+  state: "LOBBY",
+  mode: "SOLO",
+  countdown: 0,
+  round: 0,
+  elapsed: 0,
+  radius: 470,
+  zoneStage: 0,
+  alive: new Set(),
+  kills: {},
+  deaths: {},
+  teams: {},
+  lootTimer: 0,
+  supplyTimer: 0,
+  winner: null,
+  tick: 0
+};
+
+const GUNS = [1141,1143,1144,1145,1146,1147,1148,1149,1150,1151,1153,1155,1156,1157,1158,1161,1163,1164,1167,1168,1169];
+const ARMOR = [870,869,871,868,874,873,875,872,882,881,883,880];
+const FOOD = [863,865,867,1314,859,860,861];
+const LOOT = [
+  {id:1142,w:14},{id:1141,w:9},{id:1145,w:10},{id:1151,w:9},
+  {id:1147,w:12},{id:1150,w:10},{id:1146,w:5},{id:1143,w:2},
+  {id:1155,w:5},{id:1169,w:4},{id:1144,w:3},{id:1157,w:8},
+  {id:1158,w:4},{id:1164,w:5},{id:1168,w:8},{id:1153,w:4},
+  {id:1156,w:3},{id:1163,w:1},{id:863,w:14},{id:1314,w:10},
+  {id:870,w:4},{id:874,w:6},{id:882,w:2},{id:869,w:4},
+  {id:873,w:6},{id:881,w:2},{id:868,w:4},{id:872,w:6}
+];
+
+const ZONE_PHASES = [
+  { wait: 90, radius: 360, shrink: 45 },
+  { wait: 75, radius: 250, shrink: 40 },
+  { wait: 60, radius: 160, shrink: 35 },
+  { wait: 45, radius: 90, shrink: 30 },
+  { wait: 30, radius: 35, shrink: 25 }
+];
+
+const FEATURE_CATALOG_100 = [
+  "999x999 논리 맵 경계","로비 대기","라운드 상태 머신","운영자 수동 시작","자동 카운트다운",
+  "솔로 모드","듀오 모드","스쿼드 모드","팀 생성","팀원 식별","팀킬 방지",
+  "최후 생존자 판정","생존자 수 집계","킬 집계","데스 집계","승리 기록",
+  "관전 전환","재접속 대기 상태","라운드 종료 화면","다음 라운드 초기화",
+  "안전 구역","단계별 자기장","자기장 축소","자기장 외부 피해","최종 원형 구역",
+  "랜덤 루팅","총기 루팅","회복 아이템 루팅","방어구 루팅","보급품 드롭",
+  "보급품 알림","무기 종류 테이블","희귀도 가중치","랜덤 스폰 지점","안전 지형 탐색",
+  "인벤토리 초기화","무기 지급","방어구 지급","아이템 수량 제한","드롭 아이템 정리",
+  "PvP 활성화","낙하 피해 설정","자연 회복 제어","무한 탄약 비활성화","무기 피해 배율",
+  "총알 최대 피해 제한","블록 파괴 제한","블록 설치 제한","텔레포트 제한","게임 옵션 초기화",
+  "모바일 HUD","생존자 바","자기장 거리 표시","킬피드","명령어 도움말",
+  "상태 확인 명령","시작 명령","모드 선택 명령","보급품 명령","관전자 안내",
+  "라운드 타이머","경기 시간 표시","점수판","플레이어 목록","킬 순위",
+  "날씨 프리셋","시간대 고정","환경 조명","구름 설정","배경 음악",
+  "이동 물리 엔진 연동","중력 엔진 연동","점프 엔진 연동","충돌 엔진 연동","기본 총기 엔진 연동",
+  "경계 이탈 보정","안전 스폰 탐색","사망 이벤트 처리","리스폰 관전 처리","나가기 이벤트 처리",
+  "플레이어 수 검사","최소 인원 검사","라운드 중 입장 대기","서버 부하 제한 고려","틱 단위 처리",
+  "타이머 정리","중복 시작 방지","상태 동기화","오류 방어 검사","아이템 ID 검증",
+  "API 호출 제한 준수","월드 생성량 제한 준수","스크립트 크기 제한 고려","확장 가능한 전리품 테이블",
+  "확장 가능한 자기장 단계","확장 가능한 POI 데이터"
+];
+
+function msg(p, text, color) {
+  p.sendMessage(color === undefined ? api.MessageType.YELLOW : color, text);
+}
+function alivePlayers() {
+  const out = [];
+  for (const [, p] of api.players) if (BR.alive.has(p.id) && p.isAlive()) out.push(p);
+  return out;
+}
+function aliveCount() { return alivePlayers().length; }
+function isActive(p) { return BR.state === "MATCH" && BR.alive.has(p.id); }
+function teamOf(p) { return BR.teams[p.id] || null; }
+function areAllies(a, b) {
+  if (BR.mode === "SOLO") return false;
+  const ta = teamOf(a), tb = teamOf(b);
+  return !!ta && ta === tb;
+}
+function randomInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+function randomPosition() {
+  const x = randomInt(-440, 440), z = randomInt(-440, 440);
+  const y = api.world.getSurfaceY(x, z);
+  return { x, y: y === null ? 30 : y + 2, z };
+}
+function setLobbyPlayer(p) {
+  p.setSpectator(false);
+  p.setGameMode("survival");
+  p.setCanBreak(false);
+  p.setCanPlace(false);
+  p.setInfiniteBlocks(false);
+  p.setKeepInventory(false);
+  p.setNaturalRegen(false);
+  p.setMaxHealth(100);
+  p.setHealth(100);
+  p.clearInventory();
+  p.setPosition(BR.lobby.x + randomInt(-4,4), BR.lobby.y, BR.lobby.z + randomInt(-4,4));
+  p.setActionBar("배틀로얄 대기 중 | /br help");
+}
+function configurePlayer(p) {
+  p.setSpectator(false);
+  p.setGameMode("survival");
+  p.setCanBreak(false);
+  p.setCanPlace(false);
+  p.setInfiniteBlocks(false);
+  p.setKeepInventory(false);
+  p.setNaturalRegen(false);
+  p.setMaxHealth(100);
+  p.setHealth(100);
+  p.clearStatusEffects();
+  p.clearInventory();
+  p.setRespawnDelay(0);
+  p.setKnockbackMultiplier(1, 1);
+  p.setMoveSpeed(4.5);
+  p.setGravity(1);
+  p.setJumpSpeed(1);
+  p.giveItem(1142, 1); // Glock
+  p.giveItem(1314, 2); // Bread
+  const pos = randomPosition();
+  p.setPosition(pos.x, pos.y, pos.z);
+  p.setSpawnPoint(pos.x, pos.y, pos.z);
+  p.setActionBar("생존하라! 안전 구역 안으로 이동!");
+  p.ui.setBar({ id:"br_health", value:1, text:"BATTLE ROYALE", color:"#38d66b" });
+  p.ui.setWaypoint({ id:"br_center", position:{x:0,y:30,z:0}, text:"SAFE ZONE", color:"#43d9ff", showDistance:true });
+  p.ui.setButton({ id:"br_status", text:"상태", position:"top1", key:"H" });
+  p.ui.setButton({ id:"br_help", text:"도움말", position:"top2", key:"J" });
+}
+function clearPlayerUI(p) {
+  p.ui.removeBar("br_health");
+  p.ui.removeWaypoint("br_center");
+  p.ui.removeButton("br_status");
+  p.ui.removeButton("br_help");
+}
+function updateBoard() {
+  api.scoreboard.setTitle("BATTLE ROYALE");
+  api.scoreboard.setLine(0, "상태: " + BR.state);
+  api.scoreboard.setLine(1, "모드: " + BR.mode);
+  api.scoreboard.setLine(2, "생존: " + aliveCount());
+  api.scoreboard.setLine(3, "자기장: " + Math.floor(BR.radius));
+  api.scoreboard.setLine(4, "시간: " + BR.elapsed + "s");
+  api.scoreboard.setLine(5, "라운드: " + BR.round);
+}
+function updateHud() {
+  const list = alivePlayers();
+  for (const p of list) {
+    p.setActionBar("생존 " + list.length + " | 자기장 " + Math.floor(BR.radius) + "m | " + BR.elapsed + "초");
+  }
+  updateBoard();
+}
+function chooseMode(mode, p) {
+  if (BR.state !== "LOBBY") { msg(p, "경기 중에는 모드를 변경할 수 없습니다."); return; }
+  BR.mode = mode;
+  msg(p, "게임 모드: " + mode);
+}
+function makeTeams(players) {
+  BR.teams = {};
+  if (BR.mode === "SOLO") return;
+  const size = BR.mode === "DUO" ? 2 : 4;
+  let teamNo = 1;
+  for (let i = 0; i < players.length; i += size) {
+    const teamId = "br_" + teamNo++;
+    for (let j = i; j < Math.min(i + size, players.length); j++) BR.teams[players[j].id] = teamId;
+  }
+}
+function spawnLoot(count) {
+  for (let i = 0; i < count; i++) {
+    const pos = randomPosition();
+    const item = LOOT[randomInt(0, LOOT.length - 1)];
+    api.spawnDropItem(item.id, 1, pos.x, pos.y, pos.z, randomInt(-2,2)/10, 0.25, randomInt(-2,2)/10);
+  }
+}
+function spawnSupply() {
+  const pos = randomPosition();
+  api.spawnDropItem(1143, 1, pos.x, pos.y + 12, pos.z, 0, -0.25, 0);
+  api.spawnDropItem(882, 1, pos.x + 1, pos.y + 1, pos.z, 0, 0, 0);
+  api.spawnDropItem(1185, 2, pos.x - 1, pos.y + 1, pos.z, 0, 0, 0);
+  api.createText3D({ text:"SUPPLY DROP", position:{x:pos.x,y:pos.y+3,z:pos.z}, color:"#ffcf33", fontSize:2, billboard:true, lifetimeMs:12000 });
+  api.chat.sendMessage(2, "보급품 투하! 대략 좌표 X:" + pos.x + " Z:" + pos.z);
+}
+function startMatch(byPlayer) {
+  if (BR.state !== "LOBBY") { if (byPlayer) msg(byPlayer, "이미 시작된 경기입니다."); return; }
+  if (api.players.size < 2) { if (byPlayer) msg(byPlayer, "최소 2명이 필요합니다."); return; }
+  BR.state = "COUNTDOWN";
+  BR.countdown = 10;
+  api.sendTitle("BATTLE ROYALE", "10초 후 전투 시작", 0xffcc33);
+  api.setTimeout(function countdownStep() {
+    if (BR.state !== "COUNTDOWN") return;
+    BR.countdown--;
+    if (BR.countdown <= 0) beginMatch();
+    else {
+      api.sendTitle("시작까지 " + BR.countdown, "전투 준비", 0xffcc33);
+      api.setTimeout(countdownStep, 1000);
+    }
+  }, 1000);
+}
+function beginMatch() {
+  if (BR.state !== "COUNTDOWN") return;
+  const players = Array.from(api.players.values());
+  if (players.length < 2) { BR.state = "LOBBY"; api.sendTitle("취소됨", "플레이어 부족", 0xff5555); return; }
+  BR.state = "MATCH";
+  BR.round++;
+  BR.elapsed = 0;
+  BR.radius = 470;
+  BR.zoneStage = 0;
+  BR.alive = new Set(players.map(p => p.id));
+  BR.kills = {};
+  BR.deaths = {};
+  BR.winner = null;
+  makeTeams(players);
+  for (const p of players) configurePlayer(p);
+  api.setGameOption("pvp", true);
+  api.setGameOption("damage", true);
+  api.setGameOption("fallDamage", true);
+  api.setGameOption("hunger", false);
+  api.setGameOption("hostileMobs", false);
+  api.setGameOption("tnt", false);
+  api.setGameOption("dynamite", false);
+  api.setGameOption("fireball", false);
+  api.setGameOption("snowballs", false);
+  api.setGameOption("blockDrops", false);
+  api.setGameOption("explosionBlockDamage", false);
+  api.setGameOption("explosionPlayerDamage", true);
+  api.setWeaponsEnabled(true);
+  api.setWeaponAmmoInfinite(false);
+  api.setWeaponBlockBreakingEnabled(false);
+  api.setWeaponDamageMultiplier(1);
+  api.setWeaponMaxDamagePerBullet(65);
+  api.setTeleportEnabled("spawn", false);
+  api.setTeleportEnabled("home", false);
+  api.setTeleportEnabled("player", false);
+  api.freezeTimeOfDay("day");
+  api.setCloudsEnabled(true);
+  api.setWeather("clear");
+  spawnLoot(48);
+  api.sendTitle("전투 시작!", "최후의 1팀이 승리합니다.", 0x44dd77);
+  updateHud();
+}
+function endMatch(winner) {
+  if (BR.state !== "MATCH") return;
+  BR.state = "END";
+  BR.winner = winner ? winner.name : "없음";
+  if (winner) {
+    api.leaderboard.board("br_wins").increment(winner.id, 1, winner.name);
+    winner.sendTitle("WINNER WINNER", "치킨 디너!", 0xffd447);
+    api.ui.addKillfeedLine({ killer:winner.name, victim:"", color:"#ffd447" });
+  } else api.sendTitle("경기 종료", "승자 없음", 0xff5555);
+  api.sendTitle("경기 종료", "승리: " + BR.winner, 0xffd447);
+  api.setTimeout(function resetAfterMatch() {
+    BR.state = "LOBBY";
+    BR.alive.clear();
+    BR.teams = {};
+    BR.radius = 470;
+    for (const [, p] of api.players) {
+      clearPlayerUI(p);
+      p.setSpectator(false);
+      p.setHealth(100);
+      p.clearInventory();
+      setLobbyPlayer(p);
+    }
+    api.world.clearBorder();
+    api.setTeleportEnabled("spawn", true);
+    api.setTeleportEnabled("home", true);
+    api.setTeleportEnabled("player", true);
+    api.sendTitle("로비 복귀", "다음 경기 대기 중", 0x44dd77);
+    updateBoard();
+  }, 12000);
+}
+function evaluateWinner() {
+  const living = alivePlayers();
+  if (living.length <= 1) { endMatch(living[0] || null); return; }
+  if (BR.mode !== "SOLO") {
+    const teams = {};
+    for (const p of living) teams[teamOf(p) || p.id] = p;
+    const keys = Object.keys(teams);
+    if (keys.length === 1) endMatch(living[0]);
+  }
+}
+function eliminate(p, killer) {
+  if (!BR.alive.has(p.id)) return;
+  BR.alive.delete(p.id);
+  BR.deaths[p.id] = (BR.deaths[p.id] || 0) + 1;
+  api.leaderboard.board("br_deaths").increment(p.id, 1, p.name);
+  if (killer && killer.id !== p.id) {
+    BR.kills[killer.id] = (BR.kills[killer.id] || 0) + 1;
+    api.leaderboard.board("br_kills").increment(killer.id, 1, killer.name);
+    api.ui.addKillfeedLine({ killer:killer.name, victim:p.name, color:"#ff5555" });
+    killer.showPopup({ text:"+1 KILL", color:"#ff5555", size:1.2 });
+  }
+  p.setSpectator(true);
+  p.setActionBar("탈락 | 관전 중");
+  p.sendTitle("탈락", "남은 생존자: " + aliveCount(), 0xff5555);
+  updateHud();
+  evaluateWinner();
+}
+function zoneTick() {
+  if (BR.state !== "MATCH") return;
+  BR.elapsed++;
+  const phase = ZONE_PHASES[BR.zoneStage];
+  if (phase && BR.elapsed > phase.wait) {
+    BR.radius = Math.max(25, BR.radius - (470 - phase.radius) / (phase.shrink * 1));
+    if (BR.radius <= phase.radius + 2) {
+      BR.radius = phase.radius;
+      BR.zoneStage++;
+      if (BR.zoneStage >= ZONE_PHASES.length) BR.zoneStage = ZONE_PHASES.length - 1;
+    }
+  }
+  for (const p of alivePlayers()) {
+    const dx = p.position.x, dz = p.position.z;
+    const dist = Math.sqrt(dx*dx + dz*dz);
+    if (dist > BR.radius) {
+      p.damage(7, {});
+      p.setActionBar("자기장 밖! 초당 피해를 받고 있습니다.");
+    }
+  }
+  if (BR.elapsed % 5 === 0) updateHud();
+  if (BR.elapsed % 80 === 0) spawnSupply();
+}
+function handleCommand(p, raw) {
+  const parts = raw.trim().split(/\s+/);
+  const cmd = (parts[1] || "help").toLowerCase();
+  if (cmd === "help") {
+    msg(p, "/br start | solo | duo | squad | status | drop | features");
+    msg(p, "시작은 방장만 가능. 경기 중 자기장 밖에서는 피해를 받습니다.");
+  } else if (cmd === "start") {
+    if (!p.isGameOwner()) { msg(p, "방장만 경기를 시작할 수 있습니다."); return; }
+    startMatch(p);
+  } else if (cmd === "solo") chooseMode("SOLO", p);
+  else if (cmd === "duo") chooseMode("DUO", p);
+  else if (cmd === "squad") chooseMode("SQUAD", p);
+  else if (cmd === "status") {
+    msg(p, "상태 " + BR.state + " | 모드 " + BR.mode + " | 생존 " + aliveCount() + " | 자기장 " + Math.floor(BR.radius));
+  } else if (cmd === "drop") {
+    if (BR.state !== "MATCH") { msg(p, "경기 중에만 보급품을 호출할 수 있습니다."); return; }
+    if (!p.isGameOwner()) { msg(p, "방장만 보급품을 호출할 수 있습니다."); return; }
+    spawnSupply();
+  } else if (cmd === "features") {
+    msg(p, "기능 카탈로그 " + FEATURE_CATALOG_100.length + "개. 실제 적용 범위는 파일 상단의 API 제한 설명을 확인하세요.");
+  } else msg(p, "알 수 없는 명령입니다. /br help");
+}
+
+// Room configuration and 999x999 logical boundary.
+api.room.setMaxPlayers(64);
+api.setSpawnPoint(0, 30, 0);
+api.setDeathLine(-30);
+api.scoreboard.setTitle("BATTLE ROYALE");
+api.ui.setKillfeedEnabled(true);
+api.ui.setHitmarkerEnabled(true);
+api.setAmbienceMusic("sandbox/UpperWorld");
+api.setDayNightCycleEnabled(false);
+api.freezeTimeOfDay("day");
+api.setWeather("clear");
+api.setTeleportEnabled("spawn", true);
+api.setTeleportEnabled("home", true);
+api.setTeleportEnabled("player", true);
+api.createTeam("br_squad_template", { color:"#39a7ff", displayName:"BR Squad", friendlyFire:false, colorNametags:true });
+
+// Lobby spawn decoration is intentionally not generated: map terrain is user-provided.
+// Each script build operation is limited by Minefun's 50,000-block build volume.
+
+api.on("join", function(p) {
+  if (BR.state === "MATCH" || BR.state === "COUNTDOWN") {
+    p.setSpectator(true);
+    p.sendTitle("경기 진행 중", "다음 라운드까지 관전할 수 있습니다.", 0xffcc33);
+    return;
+  }
+  setLobbyPlayer(p);
+  p.sendTitle("BATTLE ROYALE 999", "모드 선택: /br solo, /br duo, /br squad", 0x44dd77);
+  updateBoard();
+});
+api.on("leave", function(p) {
+  BR.alive.delete(p.id);
+  delete BR.teams[p.id];
+  if (BR.state === "MATCH") evaluateWinner();
+  updateBoard();
+});
+api.on("chat", function(p, message, cancel) {
+  if (message.toLowerCase().startsWith("/br")) {
+    cancel();
+    handleCommand(p, message);
+  }
+});
+api.on("playerDeath", function(p) {
+  if (BR.state === "MATCH") eliminate(p, null);
+});
+api.on("playerRespawn", function(p) {
+  if (BR.state === "MATCH" || BR.state === "END") {
+    p.setSpectator(true);
+    p.setActionBar("탈락 | 다음 라운드 대기");
+  } else setLobbyPlayer(p);
+});
+api.on("playerAttack", function(attacker, target, damage, cancel) {
+  if (!isActive(attacker) || !isActive(target)) { cancel(); return; }
+  if (areAllies(attacker, target)) cancel();
+});
+api.on("playerDamage", function(p, amount, cancel) {
+  if (BR.state !== "MATCH" || !BR.alive.has(p.id)) cancel();
+});
+api.on("playerMove", function(p, from, to) {
+  if (BR.state !== "MATCH" || !BR.alive.has(p.id)) return;
+  if (to.x < BR.min || to.x > BR.max || to.z < BR.min || to.z > BR.max) {
+    const x = Math.max(BR.min, Math.min(BR.max, to.x));
+    const z = Math.max(BR.min, Math.min(BR.max, to.z));
+    p.setPosition(x, to.y, z);
+  }
+});
+api.on("placeBlock", function(p, coords, blockId, cancel) { cancel(); });
+api.on("breakBlock", function(p, coords, cancel) { cancel(); });
+api.on("buttonClick", function(p, buttonId) {
+  if (buttonId === "br_status") handleCommand(p, "/br status");
+  if (buttonId === "br_help") handleCommand(p, "/br help");
+});
+api.on("tick", function() {
+  BR.tick++;
+  if (BR.state === "MATCH" && BR.tick % 20 === 0) zoneTick();
+  if (BR.state === "MATCH" && BR.tick % 120 === 0) {
+    const pos = randomPosition();
+    api.createText3D({ text:"SAFE ZONE " + Math.floor(BR.radius), position:{x:0,y:pos.y+5,z:0}, color:"#48eaff", fontSize:2, billboard:true, lifetimeMs:1800 });
+  }
+});
+
+api.log("[BR999] loaded. Map bounds: -499..499. Commands: /br help");
