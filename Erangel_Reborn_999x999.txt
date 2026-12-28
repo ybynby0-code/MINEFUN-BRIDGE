@@ -1,0 +1,184 @@
+// ERANGEL REBORN — 새로 생성하는 999x999 배틀로얄 월드
+// 기존 에란겔 맵 파일을 읽거나 축소하지 않습니다.
+// 새 빈 월드에서 실행 권장. /erangelbuild 입력 시 생성 시작.
+// 좌표 범위: X/Z -499..499 | 지형 높이: Y 48..125
+
+const CFG = {
+  min: -499, max: 499, sea: 58,
+  step: 8, batch: 18, delay: 1,
+  blocks: {
+    grass: 1, dirt: 2, stone: 466, gravel: 620,
+    sand: 417, water: 106, road: 5,
+    wood: 473, planks: 470, leaves: 474,
+    pineLeaves: 501, trunk: 472, pineTrunk: 475,
+    fence: 584, roof: 462, rock: 111
+  }
+};
+const B = CFG.blocks;
+let jobs = [], jobIndex = 0, started = false;
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+function noise(x,z,s) {
+  const gx=Math.floor(x/s), gz=Math.floor(z/s);
+  const h=(a,b)=>{let n=Math.imul(a|0,374761393)+Math.imul(b|0,668265263);n=Math.imul(n^(n>>>13),1274126177);return ((n^(n>>>16))>>>0)/4294967295;};
+  const fx=x/s-gx, fz=z/s-gz, u=fx*fx*(3-2*fx), v=fz*fz*(3-2*fz);
+  const a=h(gx,gz),b=h(gx+1,gz),c=h(gx,gz+1),d=h(gx+1,gz+1);
+  return (a+(b-a)*u)*(1-v)+(c+(d-c)*u)*v;
+}
+function riverDist(x,z) {
+  const p=[[-490,-210],[-340,-155],[-190,-95],[-35,-5],[120,72],[280,145],[490,215]];
+  let best=9999;
+  for(let i=0;i<p.length-1;i++){
+    const [ax,az]=p[i],[bx,bz]=p[i+1],dx=bx-ax,dz=bz-az;
+    const t=clamp(((x-ax)*dx+(z-az)*dz)/(dx*dx+dz*dz),0,1);
+    best=Math.min(best,Math.hypot(x-ax-dx*t,z-az-dz*t));
+  }
+  return best;
+}
+function heightAt(x,z) {
+  const edge=Math.min(499-Math.abs(x),499-Math.abs(z));
+  const coast=clamp(edge/70,0,1);
+  const n1=noise(x+1300,z-800,155), n2=noise(x-500,z+900,62), n3=noise(x+70,z-90,25);
+  let h=66+(n1-.5)*28+(n2-.5)*16+(n3-.5)*6;
+  const mountain=clamp(1-Math.hypot(x-265,z-285)/250,0,1);
+  h+=mountain*(20+n2*32);
+  const ridge=clamp(1-Math.abs(z-(250+.2*x+24*Math.sin(x/65)))/42,0,1);
+  h+=ridge*16;
+  h-=clamp(1-riverDist(x,z)/38,0,1)*14;
+  h=CFG.sea+(h-CFG.sea)*coast;
+  const towns=[[-90,-35,70],[300,55,66],[-330,180,58],[150,-270,55],[-260,-260,48],[350,-280,48],[15,300,45]];
+  for(const t of towns){const d=Math.hypot(x-t[0],z-t[1]);if(d<t[2]){const k=clamp((t[2]-d)/18,0,1);h=h*(1-k)+64*k;}}
+  const lake=Math.hypot(x-205,z+95); if(lake<50) h=Math.min(h,56+lake*.04);
+  return Math.round(clamp(h,48,125));
+}
+function add(fn){jobs.push(fn);}
+function fill(x1,y1,z1,x2,y2,z2,id){
+  add(()=>api.fillBlocks(
+    {x:Math.min(x1,x2),y:Math.min(y1,y2),z:Math.min(z1,z2)},
+    {x:Math.max(x1,x2),y:Math.max(y1,y2),z:Math.max(z1,z2)},id
+  ));
+}
+function block(x,y,z,id){add(()=>api.setBlock(x,y,z,id));}
+function segment(ax,az,bx,bz,width,id=B.road){
+  const len=Math.hypot(bx-ax,bz-az), count=Math.ceil(len/7);
+  for(let i=0;i<=count;i++){
+    const t=i/count,x=Math.round(ax+(bx-ax)*t),z=Math.round(az+(bz-az)*t),y=heightAt(x,z);
+    fill(x-width,y,z-width,x+width,y,z+width,id);
+  }
+}
+function building(cx,cz,w,d,floors,style){
+  const y=heightAt(cx,cz)+1,x1=cx-Math.floor(w/2),x2=cx+Math.floor(w/2),z1=cz-Math.floor(d/2),z2=cz+Math.floor(d/2);
+  const wall=style===0?B.wood:(style===1?B.stone:B.gravel);
+  fill(x1,y,z1,x2,y,z2,B.stone);
+  fill(x1,y+1,z1,x2,y+floors*3,z1,wall);
+  fill(x1,y+1,z2,x2,y+floors*3,z2,wall);
+  fill(x1,y+1,z1,x1,y+floors*3,z2,wall);
+  fill(x2,y+1,z1,x2,y+floors*3,z2,wall);
+  for(let f=1;f<floors;f++) fill(x1+1,y+f*3,z1+1,x2-1,y+f*3,z2-1,B.planks);
+  fill(x1,y+floors*3+1,z1,x2,y+floors*3+1,z2,style===1?B.roof:B.planks);
+  // 출입구를 남겨 건물 외벽 일부를 끊음
+  fill(cx-1,y+1,z1,cx+1,y+2,z1,0);
+}
+function town(cx,cz,rx,rz,large){
+  for(let x=-rx;x<=rx;x+=26) segment(cx+x,cz-rz,cx+x,cz+rz,1);
+  for(let z=-rz;z<=rz;z+=26) segment(cx-rx,cz+z,cx+rx,cz+z,1);
+  let i=0;
+  for(let x=-rx+13;x<rx;x+=26) for(let z=-rz+13;z<rz;z+=26){
+    if(noise(cx+x,cz+z,13)>.24) building(cx+x,cz+z,large?13:9,large?13:9,large?3:(noise(x,z,7)>.6?2:1),i++%3);
+  }
+}
+function tree(x,z,tall){
+  const y=heightAt(x,z)+1,h=tall?7:5,tr=tall?B.pineTrunk:B.trunk,lf=tall?B.pineLeaves:B.leaves;
+  fill(x,y,z,x,y+h,z,tr);
+  fill(x-2,y+h-2,z-2,x+2,y+h,z+2,lf);
+  fill(x-1,y+h+1,z-1,x+1,y+h+1,z+1,lf);
+}
+function forest(cx,cz,rx,rz,count,seed){
+  for(let i=0;i<count;i++){
+    const x=Math.round(cx+(noise(i+seed,cx,17)*2-1)*rx);
+    const z=Math.round(cz+(noise(i+seed+700,cz,19)*2-1)*rz);
+    if(riverDist(x,z)>20&&heightAt(x,z)>CFG.sea+3) tree(x,z,noise(i,seed,9)>.5);
+  }
+}
+function terrain(){
+  // 넓은 지형 타일을 사용해 API 호출량을 억제
+  for(let z=CFG.min;z<=CFG.max;z+=CFG.step) for(let x=CFG.min;x<=CFG.max;x+=CFG.step){
+    const cx=x+CFG.step/2,cz=z+CFG.step/2,h=heightAt(cx,cz);
+    const edge=Math.min(499-Math.abs(cx),499-Math.abs(cz));
+    const sand=edge<20||riverDist(cx,cz)<12||Math.hypot(cx-205,cz+95)<45;
+    const top=sand?B.sand:B.grass;
+    fill(x,0,z,Math.min(499,x+CFG.step-1),Math.max(1,h-1),Math.min(499,z+CFG.step-1),B.dirt);
+    fill(x,h-3,z,Math.min(499,x+CFG.step-1),h-1,Math.min(499,z+CFG.step-1),B.dirt);
+    fill(x,h,z,Math.min(499,x+CFG.step-1),h,Math.min(499,z+CFG.step-1),top);
+    if(h<CFG.sea) fill(x,h+1,z,Math.min(499,x+CFG.step-1),CFG.sea,Math.min(499,z+CFG.step-1),B.water);
+  }
+}
+function specialLocations(){
+  // 주요 랜드마크: 포친키, 야스나야, 조지폴, 밀타, 프리모르스크, 노보레프노예, 스탈버
+  town(-90,-35,58,48,true);
+  town(300,55,52,44,true);
+  town(-330,180,42,36,false);
+  town(150,-270,40,34,false);
+  town(-260,-260,34,30,false);
+  town(350,-280,32,28,false);
+  town(15,300,30,28,false);
+  // 군사기지와 격납고/관제탑
+  const bx=255,bz=-70,by=heightAt(bx,bz)+1;
+  fill(bx-58,by,bz-48,bx+58,by,bz+48,B.gravel);
+  building(bx-24,bz,32,24,3,1); building(bx+24,bz,32,24,3,1);
+  building(bx,bz-30,11,11,6,1);
+  for(let x=bx-60;x<=bx+60;x+=4){block(x,by+1,bz-50,B.fence);block(x,by+1,bz+50,B.fence);}
+  for(let z=bz-48;z<=bz+48;z+=4){block(bx-60,by+1,z,B.fence);block(bx+60,by+1,z,B.fence);}
+  // 강을 건너는 다리 3곳
+  for(const p of [[-115,-45],[35,48],[190,112]]){
+    const x=p[0],z=p[1],y=heightAt(x,z)+2;
+    fill(x-10,y,z-4,x+10,y,z+4,B.road);
+    fill(x-10,y-2,z-4,x-8,y-1,z+4,B.stone);
+    fill(x+8,y-2,z-4,x+10,y-1,z+4,B.stone);
+  }
+  // 도시를 연결하는 간선도로
+  segment(-90,-35,300,55,2); segment(-90,-35,-330,180,2);
+  segment(-90,-35,150,-270,2); segment(-90,-35,-260,-260,2);
+  segment(300,55,350,-280,2); segment(300,55,255,-70,2);
+  segment(15,300,-330,180,1); segment(15,300,300,55,1);
+  // 숲 지대
+  forest(-420,330,65,80,100,11); forest(-390,-300,70,65,90,21);
+  forest(80,180,75,70,100,31); forest(410,360,55,75,80,41);
+  forest(390,-80,55,65,70,51); forest(-30,-420,65,45,60,61);
+  // 산악 능선 바위
+  for(let i=0;i<110;i++){
+    const x=Math.round((noise(i,31,13)*2-1)*470),z=Math.round((noise(i,77,17)*2-1)*470);
+    if(heightAt(x,z)>96) block(x,heightAt(x,z)+1,z,B.stone);
+  }
+  api.setSpawnPoint(-90,heightAt(-90,-35)+3,-35);
+  api.createText3D({text:"ERANGEL REBORN",position:{x:-90,y:heightAt(-90,-35)+18,z:-35},color:"#FFFFFF",fontSize:5,billboard:true});
+}
+function runJobs(){
+  let n=0;
+  while(jobIndex<jobs.length&&n<CFG.batch){jobs[jobIndex++]();n++;}
+  api.scoreboard.setLine(0,"WORLD BUILD "+Math.floor(jobIndex/jobs.length*100)+"%");
+  if(jobIndex<jobs.length){api.setTimeout(runJobs,CFG.delay);return;}
+  jobs=[];
+  specialLocations();
+  api.scoreboard.setLine(0,"ERANGEL REBORN READY");
+  api.sendTitle("ERANGEL REBORN","999 x 999 MAP COMPLETE",0x55CCFF);
+  api.log("[ERANGEL] map generation complete. Jobs: "+jobIndex);
+}
+function start(){
+  if(started||api.storage.get("erangel_reborn_999_started")){api.chat.sendMessage(2,"맵 생성이 이미 시작되었거나 완료된 월드입니다.");return;}
+  started=true;api.storage.set("erangel_reborn_999_started",true);
+  api.setDayNightCycleEnabled(false);api.freezeTimeOfDay("day");
+  api.setCloudsEnabled(true);api.setSkybox("Sky_Toon5");api.setEnvironmentLight(1);
+  api.setDeathLine(-20);api.scoreboard.setTitle("ERANGEL REBORN 999");
+  api.sendTitle("ERANGEL REBORN","GENERATING NEW WORLD",0x55CCFF);
+  terrain();runJobs();
+}
+api.on("chat",(player,message)=>{
+  if(typeof message==="string"&&message.trim().toLowerCase()==="/erangelbuild"){
+    player.sendMessage(2,"새 에란겔 지형 생성을 시작합니다. 월드 생성 중에는 기다려 주세요.");
+    start();
+  }
+});
+api.on("join",(player)=>{
+  player.sendMessage(3,"ERANGEL REBORN 999x999 로드됨. 관리자 명령어: /erangelbuild");
+});
+api.log("[ERANGEL REBORN] loaded. In an empty world, type /erangelbuild.");
