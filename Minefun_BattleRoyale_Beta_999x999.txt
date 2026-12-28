@@ -1,0 +1,2204 @@
+// ============================================================
+//  커스텀 마인펀 배그 베타 — 999×999 배틀로얄 통합 맵
+//  · 500×500 노이즈 지형 (언덕 · 강 2개 · 호수 · 해변)
+//  · 지하 층: 흙 → 돌(광물) → 베드락 · 지하 동굴 + 입구 8개
+//  · 바이옴 6종 + 눈 덮인 산 4개 · 나무 5종 + 선인장
+//  · 총 킬 → 폭죽 파티클 · 좀비 3종 + Gloommaw · 총탄 무제한
+//  · XP/레벨 + XP 상점 NPC + 제작 레시피(총기 제외 — 총은 상점 전용)
+//  · 관리자: 자동 크리에이티브 + 추가 관리자 최대 5명
+//
+//  v3.7.1 수정 내역 (★저장하면 죽는 문제 수정):
+//  · ★원인1 — v3.7에서 상점 상태 선언(shopNpcId·openShopDialog)이 누락되어
+//    저장(재시작)할 때마다 시작 코드가 ReferenceError로 사망. → 선언 복원.
+//  · ★원인2 — 시작 중 한 단계라도 예외가 터지면 그 뒤 전부 실행되지 않던 구조를
+//    안전 시작(safeStep)으로 변경: 어떤 단계가 실패해도 로그만 남기고 계속 진행.
+//    (storage 읽기, join/leave 핸들러도 방어 코드 추가)
+//  · ★재시작 직후 플레이어 보호 — 접속자 즉시 완전 회복 + 10초간 피해 저항 90%.
+//  · ★질식사 방지 — 재생성/검증이 플레이어가 서 있는 컬럼(동굴·갱도 내부)을
+//    블록으로 채우지 않게 해당 컬럼 작업을 잠시 미룸 (자리를 뜨면 다음 차수에
+//    자동 보수). 플레이어가 파거나 지은 컬럼은 기존 보호 목록으로 계속 보존.
+//  · v3.7 기능(전원 건축 허용 · 총기 제작 제거 · 건축물 영구 보호) 유지.
+//  · TERRAIN_VERSION은 동일 — 기존 완성 맵을 그대로 재사용합니다.
+//  · PvP는 방의 게임옵션 UI에서 직접 설정
+// ============================================================
+
+// ---------- 블록/아이템 ID 상수 ----------
+const GRASSY_DIRT = 1          // 평원 표면
+const DIRT = 2                 // 지하 흙
+const SAND = 417               // 사막/해변/강바닥
+const SNOW = 258               // 눈 표면/산 눈 덮개
+const STONE = 466              // 지하 돌
+const WATER = 106              // 강/호수 물
+const BEDROCK = 652            // 맨 아래 베드락 (낙사 방지)
+const DARK_FOREST_GRASS = 618  // 어두운숲 표면
+const GRASSY_DIRT_PLAIN = 934  // 평지 표면
+const OAK_BARK = 472
+const OAK_FOLIAGE = 474
+const BIRCH_BARK = 469
+const BIRCH_FOLIAGE = 471
+const SPRUCE_BARK = 475
+const SPRUCE_FOLIAGE = 502
+const PINE_BARK = 477
+const PINE_FOLIAGE = 501
+const PALM_TRUNK = 414
+const PALM_TOP = 424
+const SMALL_CACTUS = 415
+const COAL_ORE = 616
+const COPPER_ORE = 691
+const IRON_ORE = 830
+const GOLD_ORE = 571
+const DIAMOND_ORE = 581
+const TORCH = 1105
+const DAISIES = 25
+const POPPIES = 935
+const FOREST_GRASS = 619
+
+// ★ 아이템 상수 (시작 키트 · 상점 · 제작 레시피)
+const WOOD_PICKAXE = 856
+const WOOD_SWORD = 858
+const BREAD = 1314
+const STONE_SWORD = 854
+const IRON_PICKAXE = 848
+const IRON_SWORD = 850
+const IRON_CHESTPLATE = 873
+const DIAMOND_SWORD = 627
+const GLOCK = 1142             // 손 제작에서 제거됨 (상점 확장용으로만 유지)
+const AKM = 1141
+const AWM = 1143
+const CUBE_COIN = 912
+const COBBLESTONE = 109        // 돌 대체 재료 (제작 레시피용)
+
+// ★ 총기 ID 목록 (총 킬 폭죽 판정용)
+const GUN_IDS = new Set([
+  1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1150,
+  1151, 1152, 1153, 1154, 1155, 1156, 1157, 1158, 1159, 1160,
+  1161, 1162, 1163, 1164, 1165, 1166, 1167, 1168, 1169
+])
+
+// ---------- 설정 ----------
+// ★ 지형 알고리즘을 바꾸면 이 값을 변경하세요 (재생성 트리거).
+const TERRAIN_VERSION = "br-beta-999-v1"
+
+// 동굴 사용 여부. false로 바꾸면 동굴·입구까지 제거된 무구멍 맵이 됩니다.
+const CAVES_ENABLED = true
+
+const MAP_SIZE = 999                   // 999×999
+const HALF = (MAP_SIZE - 1) / 2        // -499..499
+const BASE_Y = 26                      // 지형 최하단 (베드락 층)
+const SPAWN_Y = 36                     // 스폰 평탄화 높이 (표면 블록 y)
+const WATER_LEVEL = 34                 // 수면 높이
+const CAVE_THRESHOLD = 0.72            // 동굴 밀도
+const BAN_POS = { x: 0, y: 10, z: 0 }  // 밴 감옥
+const XP_PER_KILL = 10
+const XP_PER_LEVEL = 100
+const MOB_CHECK_MS = 5000
+const ADMIN_LIMIT = 5
+const OPS_BATCH = 32                   // 틱당 작업량 제한 (서버 부하 완화)
+const BORDER_SIZE = Math.ceil(HALF * Math.SQRT2) + 2  // 356
+const TOTAL_COLS = MAP_SIZE * MAP_SIZE
+const VERIFY_MAX_PASSES = 1
+const VERIFY_READS_PER_TICK = 24
+const VERIFY_OPS_PER_TICK = 32
+
+const PREPARE_FULL = { from: { x: -499, y: 16, z: -499 }, to: { x: 499, y: 63, z: 499 } }
+const PREPARE_QUADS = []
+for (let px = -499; px <= 499; px += 250) {
+  for (let pz = -499; pz <= 499; pz += 250) {
+    PREPARE_QUADS.push({
+      from: { x: px, y: 16, z: pz },
+      to: { x: Math.min(499, px + 249), y: 63, z: Math.min(499, pz + 249) }
+    })
+  }
+}
+
+const MOUNTAINS = [
+  { x: -340, z: -340, r: 60, h: 16, snow: true },
+  { x: 350, z: -350, r: 52, h: 13, snow: false },
+  { x: -350, z: 340, r: 50, h: 12, snow: false },
+  { x: 340, z: 340, r: 60, h: 17, snow: true }
+]
+
+const CAVE_ENTRANCES = [
+  { x: -280, z: -280 }, { x: 280, z: -280 }, { x: -280, z: 280 }, { x: 280, z: 280 },
+  { x: 0, z: -360 }, { x: 0, z: 360 }, { x: -360, z: 0 }, { x: 360, z: 0 }
+]
+
+const MOB_POOL = ["Zombie", "Zombie Walker", "Zombie Lurker"]
+const GLOOMMAW = "Gloommaw"
+
+// ---------- 유효 블록 ID 목록 (/채우기 검증용) ----------
+const BLOCK_IDS = new Set([1,2,3,4,5,6,7,8,9,10,11,12,13,14,17,20,23,24,25,26,27,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,84,85,86,87,88,89,90,106,107,108,109,110,111,118,119,120,121,122,123,124,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,258,327,368,386,387,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,411,412,413,414,415,416,417,418,419,420,421,422,423,424,441,442,443,444,458,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480,481,482,483,484,485,486,487,488,489,490,491,492,493,494,495,496,497,498,499,500,501,502,503,504,505,506,507,508,509,510,511,512,513,514,515,516,517,518,519,520,521,522,523,524,525,526,527,528,529,530,531,532,533,534,535,536,537,538,539,540,541,542,543,544,545,546,547,548,549,550,551,552,553,554,555,556,557,558,559,562,564,566,567,568,569,570,571,572,573,574,575,577,578,579,580,581,582,583,584,586,588,590,592,593,594,598,600,602,603,604,608,609,610,611,612,613,614,615,616,617,618,619,620,621,622,623,624,625,629,630,631,633,634,636,640,642,643,644,645,646,647,648,649,650,651,652,653,654,655,656,657,658,659,660,661,662,663,664,665,666,667,668,669,670,671,672,673,674,675,676,677,678,679,680,681,682,683,684,685,686,687,688,689,690,691,692,693,694,695,696,697,698,699,700,701,702,703,704,705,706,707,708,709,710,711,712,713,714,715,716,717,718,719,720,721,722,723,724,725,726,727,728,729,730,731,732,733,734,735,736,737,738,739,740,741,742,743,744,745,746,747,748,749,750,751,752,753,754,755,756,757,758,759,760,761,762,763,764,765,766,767,768,769,770,771,772,773,774,775,776,777,778,779,780,781,782,783,784,785,786,787,788,789,790,791,792,793,794,795,796,797,798,799,800,801,802,803,804,805,806,807,808,809,810,811,812,813,814,815,816,817,818,819,820,821,822,823,824,825,826,827,828,829,830,831,832,833,834,835,838,839,840,890,894,895,897,898,900,901,902,906,907,911,915,923,924,925,926,927,928,929,930,931,932,933,934,935,945,958,959,960,961,962,963,964,965,966,967,968,969,970,971,972,976,977,978,979,980,981,982,983,984,985,986,987,988,989,990,991,992,993,994,995,996,997,998,999,1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,1012,1013,1046,1048,1050,1052,1054,1056,1058,1062,1063,1064,1066,1067,1068,1069,1070,1071,1072,1073,1074,1075,1076,1077,1078,1086,1087,1089,1090,1091,1092,1093,1094,1095,1096,1097,1098,1099,1100,1101,1102,1103,1104,1105,1108,1109,1110,1111,1112,1113,1115,1119,1120,1121,1122,1194,1195,1196,1197,1198,1199,1200,1201,1202,1203,1204,1205,1206,1210,1211,1212,1215,1229,1230,1231,1232,1233,1234,1235,1236,1237,1238,1239,1240,1241,1242,1243,1244,1245,1246,1247,1248,1249,1250,1251,1262,1307,1379,1393,1404,1405,1406,1407,1408,1409,1410,1411,1412,1413,1414,1415,1416])
+
+// ---------- 상태 ----------
+let battleModeActive = false
+let isGenerated = false
+let mapReady = false
+let terrainBuilding = false
+let finishingTerrain = false      // finishTerrain 재진입 방지
+let colsDone = 0
+let lastDecile = -1
+
+const xpMap = {}
+let banList = api.storage.get("surv_ban")
+if (!banList || typeof banList !== "object") banList = {}
+let banned = new Set(Object.keys(banList))
+
+let adminList = api.storage.get("surv_admins")
+if (!adminList || typeof adminList !== "object") adminList = {}
+
+// ★ /서바이벌로 서바이벌을 유지하기로 한 관리자 (재접속 시 다시 크리에이티브)
+const adminSurvivalOptOut = new Set()
+
+const editState = {}
+
+// ★v3.7.1 복원: XP 상점 상태 (이 선언이 빠지면 시작 코드가 전부 죽었습니다)
+let shopNpcId = null
+const openShopDialog = {}
+
+// ---------- 플레이어 건축물 보호 (수정 컬럼 기록) ----------
+// 설치/파괴/폭발로 수정된 컬럼(x,z)을 기록·저장해서 재생성·검증 때도 건축물 유지.
+const MOD_SHARD = 32                                      // 32×32 컬럼 = 저장 샤드 1개
+const MOD_SHARDS = Math.ceil(MAP_SIZE / MOD_SHARD)  // 축당 16개
+const modCols = {}        // 샤드ID "i_j" -> { 로컬인덱스: 1 }
+const modDirty = {}       // 샤드ID -> 저장 필요 플래그
+let modLoaded = false
+let modLoadQueue = null
+
+function shardId(x, z) {
+  return Math.floor((x + HALF) / MOD_SHARD) + "_" + Math.floor((z + HALF) / MOD_SHARD)
+}
+
+function colIndex(x, z) {
+  return ((x + HALF) % MOD_SHARD) * MOD_SHARD + ((z + HALF) % MOD_SHARD)
+}
+
+function markModified(x, z) {
+  x = Math.round(x)
+  z = Math.round(z)
+  if (x < -HALF || x > HALF || z < -HALF || z > HALF) return
+  const id = shardId(x, z)
+  if (!modCols[id]) modCols[id] = {}
+  modCols[id][colIndex(x, z)] = 1
+  modDirty[id] = true
+}
+
+function isModified(x, z) {
+  x = Math.round(x)
+  z = Math.round(z)
+  const s = modCols[shardId(x, z)]
+  return s !== undefined && s[colIndex(x, z)] === 1
+}
+
+function saveModifiedShards(maxWrites) {
+  let n = 0
+  for (const id in modDirty) {
+    if (!modDirty[id]) continue
+    if (maxWrites !== undefined && n >= maxWrites) break
+    modDirty[id] = false
+    const s = modCols[id]
+    const arr = []
+    for (const k in s) if (s[k]) arr.push(Number(k))
+    try {
+      api.storage.set("surv_mod_" + id, arr)
+      n++
+    } catch (e) { modDirty[id] = true }
+  }
+}
+
+function loadModifiedShards(done) {
+  if (modLoaded) { if (done) done(); return }
+  if (modLoadQueue) { if (done) modLoadQueue.push(done); return }
+  modLoadQueue = done ? [done] : []
+  const ids = []
+  for (let a = 0; a < MOD_SHARDS; a++) {
+    for (let b = 0; b < MOD_SHARDS; b++) ids.push(a + "_" + b)
+  }
+  let i = 0
+  const step = () => {
+    const end = Math.min(i + 16, ids.length)
+    for (; i < end; i++) {
+      try {
+        const arr = api.storage.get("surv_mod_" + ids[i])
+        if (arr && typeof arr.length === "number") {
+          const s = {}
+          for (let k = 0; k < arr.length; k++) s[arr[k]] = 1
+          const ex = modCols[ids[i]]           // 로드 중 새로 기록된 마크 병합
+          if (ex) for (const k in ex) s[k] = ex[k]
+          modCols[ids[i]] = s
+        }
+      } catch (e) {}
+    }
+    if (i < ids.length) {
+      api.setTimeout(step, 50)
+    } else {
+      modLoaded = true
+      const cbs = modLoadQueue
+      modLoadQueue = null
+      for (let c = 0; c < cbs.length; c++) { try { cbs[c]() } catch (e) {} }
+    }
+  }
+  step()
+}
+
+// ---------- ★v3.7.1 플레이어 점유 컬럼 (재생성·검증 질식사 방지) ----------
+// 재생성/검증 보수가 플레이어 몸이 있는 컬럼(동굴·갱도 내부)을 블록으로 채우면
+// 질식사합니다. 플레이어가 서 있는 컬럼(주변 1칸 포함)은 이번 틱 작업을 건너뛰고,
+// 자리를 뜬 뒤 검증 차수에서 자동 보수됩니다.
+let occupiedCols = {}
+
+function collectOccupiedColumns() {
+  occupiedCols = {}
+  for (const [, p] of api.players) {
+    try {
+      const px = Math.round(p.position.x)
+      const pz = Math.round(p.position.z)
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          occupiedCols[(px + dx) + "," + (pz + dz)] = true
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+function isOccupied(x, z) {
+  return occupiedCols[x + "," + z] === true
+}
+
+// ---------- 제작 레시피 (총기 제외 — 총은 XP 상점에서만 구매) ----------
+const RECIPES = [
+  { itemId: STONE_SWORD,     ingredients: [{ itemId: STONE, quantity: 2 }] },
+  { itemId: STONE_SWORD,     ingredients: [{ itemId: COBBLESTONE, quantity: 2 }] },
+  { itemId: IRON_PICKAXE,    ingredients: [{ itemId: IRON_ORE, quantity: 3 }, { itemId: STONE, quantity: 2 }] },
+  { itemId: IRON_PICKAXE,    ingredients: [{ itemId: IRON_ORE, quantity: 3 }, { itemId: COBBLESTONE, quantity: 2 }] },
+  { itemId: IRON_SWORD,      ingredients: [{ itemId: IRON_ORE, quantity: 3 }, { itemId: COAL_ORE, quantity: 1 }] },
+  { itemId: IRON_CHESTPLATE, ingredients: [{ itemId: IRON_ORE, quantity: 8 }] },
+  { itemId: DIAMOND_SWORD,   ingredients: [{ itemId: DIAMOND_ORE, quantity: 2 }, { itemId: IRON_ORE, quantity: 2 }] }
+]
+
+const SHOP_ITEMS = [
+  { label: "빵 ×5 (XP 30)",        cost: 30,  itemId: BREAD,      qty: 5 },
+  { label: "철 검 (XP 100)",       cost: 100, itemId: IRON_SWORD, qty: 1 },
+  { label: "AKM (XP 300)",         cost: 300, itemId: AKM,        qty: 1 },
+  { label: "AWM 스나이퍼 (XP 600)", cost: 600, itemId: AWM,        qty: 1 }
+]
+
+// ---------- 폭죽 파티클 (총 킬) ----------
+const FIREWORK_COLORS = [
+  { from: [255, 220, 80],  to: [255, 120, 30] },
+  { from: [255, 90, 90],   to: [255, 40, 120] },
+  { from: [120, 200, 255], to: [60, 90, 255] },
+  { from: [140, 255, 140], to: [30, 180, 80] },
+  { from: [220, 150, 255], to: [150, 60, 255] }
+]
+
+function spawnFirework(x, y, z) {
+  try {
+    const c = FIREWORK_COLORS[Math.floor(Math.random() * FIREWORK_COLORS.length)]
+    api.playParticleEffect({
+      textureId: "star",
+      pattern: "burstUp",
+      position: { x: x, y: y + 1.2, z: z },
+      count: 20,
+      lifetime: { min: 600, max: 1400 },
+      size: { min: 0.35, max: 0.8 },
+      velocity: { min: 2.5, max: 5.5, direction: { x: 0, y: 1, z: 0 }, spread: 1 },
+      gravity: { x: 0, y: -3, z: 0 },
+      drag: 2,
+      color: { from: c.from, to: c.to },
+      lightMode: "unlit",
+      space: "world"
+    })
+    api.playParticleEffect({
+      textureId: "spark",
+      pattern: "scatter",
+      position: { x: x, y: y + 1, z: z },
+      count: 10,
+      lifetime: { min: 300, max: 700 },
+      size: { min: 0.2, max: 0.45 },
+      velocity: { min: 1, max: 3, spread: 1 },
+      gravity: { x: 0, y: -5, z: 0 },
+      color: { from: c.to, to: [255, 240, 200] },
+      lightMode: "unlit"
+    })
+  } catch (e) {}
+}
+
+// ---------- 관리자 빌드 큐 (/채우기 전용) ----------
+const buildQueue = []
+let queueBusy = false
+let queueStartTick = 0
+let tickCount = 0
+
+function enqueue(job) { buildQueue.push(job); pumpQueue() }
+function buildDone() { queueBusy = false; pumpQueue() }
+function pumpQueue() {
+  if (queueBusy || buildQueue.length === 0) return
+  const job = buildQueue.shift()
+  queueBusy = true
+  queueStartTick = tickCount
+  try { job() } catch (e) { api.log("빌드 오류:", e); queueBusy = false; pumpQueue() }
+}
+
+// ---------- 유틸 ----------
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+
+function hash2(x, z) {
+  let h = (x * 374761393 + z * 668265263) | 0
+  h = ((h ^ (h >>> 13)) * 1274126177) | 0
+  h = h ^ (h >>> 16)
+  return (h >>> 0) / 4294967295
+}
+
+function vnoise(x, z, scale, seed) {
+  const fx = x / scale, fz = z / scale
+  const x0 = Math.floor(fx), z0 = Math.floor(fz)
+  const tx = fx - x0, tz = fz - z0
+  const sx = tx * tx * (3 - 2 * tx), sz = tz * tz * (3 - 2 * tz)
+  const n = seed * 1013
+  const h00 = hash2(x0 + n, z0 - n)
+  const h10 = hash2(x0 + 1 + n, z0 - n)
+  const h01 = hash2(x0 + n, z0 + 1 - n)
+  const h11 = hash2(x0 + 1 + n, z0 + 1 - n)
+  return (h00 * (1 - sx) + h10 * sx) * (1 - sz) + (h01 * (1 - sx) + h11 * sx) * sz
+}
+
+function flushOps(ops, idx, onDone) {
+  const end = Math.min(idx + OPS_BATCH, ops.length)
+  for (let i = idx; i < end; i++) {
+    const o = ops[i]
+    try { api.setBlock(o[0], o[1], o[2], o[3]) } catch (e) {}
+  }
+  if (end < ops.length) {
+    api.setTimeout(() => flushOps(ops, end, onDone), 50)
+  } else if (onDone) {
+    api.setTimeout(onDone, 50)
+  }
+}
+
+// ---------- 지형 함수 (생성과 몹 스폰이 함께 사용 — 항상 동일 결과) ----------
+function terrainHeight(x, z) {
+  const n = vnoise(x, z, 190, 1) * 0.62 + vnoise(x, z, 62, 2) * 0.38
+  let h = 33 + Math.floor(n * 8) // 33..40
+  const r1c = Math.round(110 * Math.sin(z / 82) - 40 * Math.cos(z / 160)) + 260
+  const r2c = Math.round(110 * Math.sin(x / 76) + 40 * Math.sin(x / 190)) + 180
+  const rd = Math.min(Math.abs(x - r1c), Math.abs(z - r2c))
+  if (rd < 3) h = 31
+  else if (rd < 6) h = Math.min(h, 32 + (rd - 3))
+  const d0 = Math.sqrt(x * x + z * z)
+  if (d0 < 36) {
+    const t = clamp((d0 - 12) / 24, 0, 1)
+    h = Math.round(SPAWN_Y * (1 - t) + h * t)
+  }
+  return h
+}
+
+function mountainInfo(x, z) {
+  let best = 0, snow = false
+  for (const m of MOUNTAINS) {
+    const dx = x - m.x, dz = z - m.z
+    const d = Math.sqrt(dx * dx + dz * dz)
+    if (d < m.r) {
+      const t = 1 - d / m.r
+      const mh = Math.round(Math.pow(t, 1.35) * m.h)
+      if (mh > best) { best = mh; snow = m.snow }
+    }
+  }
+  return { mh: best, snow: snow }
+}
+
+function biomeAt(x, z) {
+  const t = vnoise(x, z, 340, 11)
+  const m = vnoise(x, z, 280, 12)
+  if (t < 0.33) return "snow"
+  if (t > 0.70 && m < 0.42) return "desert"
+  if (m > 0.62 && t > 0.45) return "darkforest"
+  if (m > 0.56) return "forest"
+  if (m < 0.38) return "flat"
+  return "plains"
+}
+
+function columnInfo(x, z) {
+  const h = terrainHeight(x, z)
+  const mi = mountainInfo(x, z)
+  const biome = biomeAt(x, z)
+  const isWater = mi.mh === 0 && h < WATER_LEVEL
+  const top = isWater ? h : h + mi.mh
+  return { h: h, mh: mi.mh, snowCap: mi.snow && mi.mh >= 10, biome: biome, isWater: isWater, top: top }
+}
+
+function surfaceYAt(x, z) {
+  const ci = columnInfo(clamp(x, -HALF, HALF), clamp(z, -HALF, HALF))
+  if (ci.isWater) return null
+  return ci.top
+}
+
+function nearOrigin(x, z) { return x * x + z * z < 576 }
+
+function isCave(x, y, z) {
+  const n = vnoise(x + y * 29, z - y * 43, 28, 5) * 0.7
+    + vnoise(x * 2 + y * 11, z * 2 - y * 7, 14, 6) * 0.3
+  return n > CAVE_THRESHOLD
+}
+
+function oreFor(x, y, z) {
+  const rr = hash2(x * 31 + y * 7, z * 17 - y * 3)
+  if (y <= 28) {
+    if (rr < 0.02) return DIAMOND_ORE
+    if (rr < 0.06) return GOLD_ORE
+    if (rr < 0.13) return IRON_ORE
+    if (rr < 0.20) return COAL_ORE
+  } else if (y <= 31) {
+    if (rr < 0.02) return GOLD_ORE
+    if (rr < 0.10) return IRON_ORE
+    if (rr < 0.16) return COPPER_ORE
+    if (rr < 0.22) return COAL_ORE
+  } else {
+    if (rr < 0.05) return IRON_ORE
+    if (rr < 0.11) return COAL_ORE
+    if (rr < 0.15) return COPPER_ORE
+  }
+  return STONE
+}
+
+function surfaceBlockFor(ci) {
+  if (ci.mh > 3) return ci.snowCap ? SNOW : STONE
+  if (ci.h <= WATER_LEVEL + 1 && ci.biome !== "snow") return SAND
+  if (ci.biome === "desert") return SAND
+  if (ci.biome === "snow") return SNOW
+  if (ci.biome === "darkforest") return DARK_FOREST_GRASS
+  if (ci.biome === "flat") return GRASSY_DIRT_PLAIN
+  return GRASSY_DIRT
+}
+
+// ---------- 나무/장식 ----------
+function oakTree(put, x, y, z, r) {
+  const h = 5 + Math.floor(r * 3)
+  for (let k = 1; k <= h; k++) put(x, y + k, z, OAK_BARK)
+  for (let ly = h - 2; ly <= h - 1; ly++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        if (dx === 0 && dz === 0) continue
+        if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2(x * 3 + dx + ly * 7, z * 5 + dz - ly) < 0.5) continue
+        put(x + dx, y + ly, z + dz, OAK_FOLIAGE)
+      }
+    }
+  }
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      if (!(dx === 0 && dz === 0)) put(x + dx, y + h, z + dz, OAK_FOLIAGE)
+    }
+  }
+  put(x + 1, y + h + 1, z, OAK_FOLIAGE)
+  put(x - 1, y + h + 1, z, OAK_FOLIAGE)
+  put(x, y + h + 1, z + 1, OAK_FOLIAGE)
+  put(x, y + h + 1, z - 1, OAK_FOLIAGE)
+  put(x, y + h + 1, z, OAK_FOLIAGE)
+  put(x, y + h + 2, z, OAK_FOLIAGE)
+}
+
+function birchTree(put, x, y, z, r) {
+  const h = 5 + Math.floor(r * 2)
+  for (let k = 1; k <= h; k++) put(x, y + k, z, BIRCH_BARK)
+  for (let ly = h - 1; ly <= h; ly++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (!(dx === 0 && dz === 0)) put(x + dx, y + ly, z + dz, BIRCH_FOLIAGE)
+      }
+    }
+  }
+  put(x + 1, y + h + 1, z, BIRCH_FOLIAGE)
+  put(x - 1, y + h + 1, z, BIRCH_FOLIAGE)
+  put(x, y + h + 1, z + 1, BIRCH_FOLIAGE)
+  put(x, y + h + 1, z - 1, BIRCH_FOLIAGE)
+  put(x, y + h + 1, z, BIRCH_FOLIAGE)
+}
+
+function conifer(put, x, y, z, r, bark, leaf, base) {
+  const h = base + Math.floor(r * 4)
+  for (let k = 1; k <= h; k++) put(x, y + k, z, bark)
+  const rings = [3, 2, 3, 2, 1, 1]
+  for (let i = 0; i < rings.length; i++) {
+    const ly = y + h - 6 + i
+    const rr = rings[i]
+    for (let dx = -rr; dx <= rr; dx++) {
+      for (let dz = -rr; dz <= rr; dz++) {
+        if (Math.abs(dx) + Math.abs(dz) > rr) continue
+        if (dx === 0 && dz === 0) continue
+        put(x + dx, ly, z + dz, leaf)
+      }
+    }
+  }
+  put(x, y + h + 1, z, leaf)
+}
+
+function palmTree(put, x, y, z, r) {
+  const h = 6 + Math.floor(r * 3)
+  for (let k = 1; k <= h; k++) put(x, y + k, z, PALM_TRUNK)
+  put(x, y + h + 1, z, PALM_TOP)
+  put(x + 2, y + h, z, PALM_TOP)
+  put(x - 2, y + h, z, PALM_TOP)
+  put(x, y + h, z + 2, PALM_TOP)
+  put(x, y + h, z - 2, PALM_TOP)
+}
+
+function emitDecor(x, z, ci, top, ops) {
+  const put = (px, py, pz, id) => ops.push([px, py, pz, id])
+  const b = ci.biome
+  const r = hash2(x * 3 + 11, z * 5 + 7)
+  const beach = ci.h <= WATER_LEVEL + 1
+  if (b === "forest") {
+    if (!beach && r < 0.020) {
+      const rr = hash2(z * 7, x * 9)
+      if (rr < 0.35) birchTree(put, x, top, z, rr)
+      else oakTree(put, x, top, z, rr)
+    } else if (r > 0.94) put(x, top + 1, z, FOREST_GRASS)
+  } else if (b === "darkforest") {
+    if (!beach && r < 0.016) conifer(put, x, top, z, hash2(z * 9, x * 7), SPRUCE_BARK, SPRUCE_FOLIAGE, 8)
+  } else if (b === "snow") {
+    if (!beach && r < 0.010) conifer(put, x, top, z, hash2(z * 9, x * 7), PINE_BARK, PINE_FOLIAGE, 7)
+  } else if (b === "plains") {
+    if (!beach && r < 0.004) oakTree(put, x, top, z, hash2(z * 9, x * 7))
+    else if (r > 0.93) put(x, top + 1, z, r > 0.965 ? POPPIES : DAISIES)
+  } else if (b === "flat") {
+    if (!beach && r < 0.0012) oakTree(put, x, top, z, hash2(z * 9, x * 7))
+    else if (r > 0.97) put(x, top + 1, z, POPPIES)
+  } else if (b === "desert") {
+    if (r < 0.009) {
+      const ch = 2 + Math.floor(hash2(z * 13, x * 3) * 2)
+      for (let k = 1; k <= ch; k++) put(x, top + k, z, SMALL_CACTUS)
+    } else if (r < 0.0105 && beach) palmTree(put, x, top, z, hash2(z * 9, x * 7))
+  }
+}
+
+// ---------- 한 컬럼(세로 기둥) 생성 ----------
+// ★주의: 이 함수와 expectedAt(검증)는 반드시 같은 조건을 써야 합니다.
+function emitColumn(x, z, ops) {
+  const ci = columnInfo(x, z)
+
+  ops.push([x, BASE_Y, z, BEDROCK])
+
+  if (ci.isWater) {
+    for (let y = BASE_Y + 1; y <= ci.h - 1; y++) ops.push([x, y, z, DIRT])
+    ops.push([x, ci.h, z, SAND])
+    for (let y = ci.h + 1; y <= WATER_LEVEL; y++) ops.push([x, y, z, WATER])
+    return
+  }
+
+  const top = ci.top
+  const mountainous = ci.mh > 3
+  const carveLimit = ci.h - 3
+
+  for (let y = BASE_Y + 1; y <= top - 4; y++) {
+    if (CAVES_ENABLED && y <= carveLimit && !nearOrigin(x, z) && isCave(x, y, z)) continue
+    ops.push([x, y, z, oreFor(x, y, z)])
+  }
+  if (mountainous) {
+    for (let y = Math.max(BASE_Y + 1, top - 3); y <= top - 1; y++) ops.push([x, y, z, STONE])
+  } else {
+    const underId = ci.biome === "desert" ? SAND : DIRT
+    for (let y = Math.max(BASE_Y + 1, top - 3); y <= top - 1; y++) ops.push([x, y, z, underId])
+  }
+  ops.push([x, top, z, surfaceBlockFor(ci)])
+  if (ci.snowCap) ops.push([x, top - 1, z, SNOW])
+
+  if (ci.mh < 2 && !nearOrigin(x, z)) emitDecor(x, z, ci, top, ops)
+}
+
+// ---------- 지하 동굴 입구 (계단 갱도 + 챔버 + 횃불) ----------
+// 급경사 경로(hi-lo > 6)는 입구 생략 — 챔버가 지표로 드러나는 것을 원천 차단.
+// 풋프린트에 플레이어 건축물이 있어도 생략(건축물 보호).
+function emitEntrance(ops, x, z) {
+  const start = columnInfo(x, z)
+  if (start.isWater) return
+  let lo = start.top, hi = start.top
+  for (let k = 1; k <= 15; k++) {
+    const t = columnInfo(x + k, z)
+    if (t.isWater) return
+    if (t.top < lo) lo = t.top
+    if (t.top > hi) hi = t.top
+  }
+  if (hi - lo > 6) return
+  for (let xx = x; xx <= x + 15; xx++) {
+    for (let zz = z - 2; zz <= z + 3; zz++) {
+      if (isModified(xx, zz)) return
+    }
+  }
+  const top = start.top
+  for (let k = 0; k <= 9; k++) {
+    const ex = x + k
+    const lt = columnInfo(ex, z).top
+    const floorY = Math.min(lt, top - k)
+    ops.push([ex, floorY, z, STONE])
+    ops.push([ex, floorY, z + 1, STONE])
+    ops.push([ex, floorY - 1, z, STONE])
+    ops.push([ex, floorY - 1, z + 1, STONE])
+    for (let ay = floorY + 1; ay <= lt + 2; ay++) {
+      ops.push([ex, ay, z, 0])
+      ops.push([ex, ay, z + 1, 0])
+    }
+  }
+  for (let xx = x + 10; xx <= x + 15; xx++) {
+    for (let zz = z - 2; zz <= z + 3; zz++) {
+      ops.push([xx, top - 9, zz, 0])
+      ops.push([xx, top - 8, zz, 0])
+      ops.push([xx, top - 10, zz, STONE])
+    }
+  }
+  ops.push([x, top + 1, z + 2, TORCH])
+}
+
+// ---------- 지형 생성기 (★ 틱 기반 — 컬럼 단위 즉시 적용 · 킬세이프) ----------
+let genRing = 0
+let genIdx = 0
+let lastFrontierPrepare = -999
+
+function prepareAround(x, z) {
+  try {
+    api.world.prepareArea(
+      { x: x - 64, y: 16, z: z - 64 },
+      { x: x + 63, y: 63, z: z + 63 }
+    )
+  } catch (e) {}
+}
+
+function saveGenProgress() {
+  try {
+    api.storage.set("surv_gen", { v: TERRAIN_VERSION, ring: genRing, idx: genIdx, cols: colsDone })
+  } catch (e) {}
+}
+
+function clearGenProgress() {
+  try { api.storage.delete("surv_gen") } catch (e) {}
+}
+
+function terrainPercent() {
+  return Math.min(99, Math.floor((colsDone / TOTAL_COLS) * 100))
+}
+
+function reportProgress() {
+  const pc = terrainPercent()
+  const d = Math.floor(pc / 10)
+  if (d > lastDecile) {
+    lastDecile = d
+    api.chat.sendMessage(api.MessageType.YELLOW, "지형 생성 중... " + pc + "%")
+    updateScoreboard()
+  }
+}
+
+function terrainTick() {
+  if (!terrainBuilding || !modLoaded) return
+  reportProgress()
+  collectOccupiedColumns() // ★v3.7.1: 이 틱에 플레이어가 서 있는 컬럼 갱신
+  let issued = 0
+  const colOps = []
+  while (issued < OPS_BATCH && genRing <= HALF) {
+    const per = (genRing === 0) ? 1 : 8 * genRing
+    if (genIdx >= per) {
+      genRing++
+      genIdx = 0
+      continue
+    }
+    const p = ringPos(genRing, genIdx)
+    // 모든 청크는 prepareAndStart()에서 구역별로 미리 준비합니다.
+    if (isModified(p.x, p.z) || isOccupied(p.x, p.z)) {
+      // ★ 건축물 보호 + 플레이어 점유 컬럼 — 재생성 스킵
+      issued += 1
+    } else {
+      colOps.length = 0
+      try { emitColumn(p.x, p.z, colOps) } catch (e) { api.log("컬럼 생성 오류:", p.x, p.z, e) }
+      for (let i = 0; i < colOps.length; i++) {
+        const o = colOps[i]
+        try { api.setBlock(o[0], o[1], o[2], o[3]) } catch (e) {}
+      }
+      issued += colOps.length
+    }
+    // setBlock 실행을 마친 뒤 진행 갱신 — 잘리면 이 컬럼은 다음 틱에 재생성(멱등)
+    genIdx++
+    colsDone++
+  }
+  if (genRing <= HALF) {
+    if (tickCount % 10 === 0) saveGenProgress()
+  } else {
+    finishTerrain()
+  }
+}
+
+function ringPos(r, i) {
+  if (r === 0) return { x: 0, z: 0 }
+  const e = Math.floor(i / (2 * r))
+  const t = i % (2 * r)
+  if (e === 0) return { x: -r + t, z: -r }
+  if (e === 1) return { x: r, z: -r + t }
+  if (e === 2) return { x: r - t, z: r }
+  return { x: -r, z: r - t }
+}
+
+function finishTerrain() {
+  if (finishingTerrain) return
+  finishingTerrain = true
+  const ops = []
+  if (CAVES_ENABLED) {
+    for (let i = 0; i < CAVE_ENTRANCES.length; i++) {
+      emitEntrance(ops, CAVE_ENTRANCES[i].x, CAVE_ENTRANCES[i].z)
+    }
+  }
+  flushOps(ops, 0, () => {
+    terrainBuilding = false
+    finishingTerrain = false
+    api.log("지형 스트리밍 완료 — 전 깊이 검증 시작")
+    verifyStart()
+  })
+}
+
+// ---------- ★ 전 깊이 검증 (구멍 완전 제거 · 건축물 보호) ----------
+let verifyActive = false
+let verifyPaused = false
+let verifyPass = 0
+let verifyX = -HALF
+let verifyZ = -HALF
+let verifyScanned = 0
+let verifyMissing = 0
+let verifyTotalFixed = 0
+let verifyLastQ = 0
+let verifyZones = []
+
+function expectedAt(x, z, ci, y) {
+  if (y === BASE_Y) return BEDROCK
+  if (ci.isWater) {
+    if (y >= BASE_Y + 1 && y <= ci.h - 1) return DIRT
+    if (y === ci.h) return SAND
+    if (y > ci.h && y <= WATER_LEVEL) return WATER
+    return -1
+  }
+  const top = ci.top
+  if (y > top) return -1
+  if (y <= top - 4) {
+    if (CAVES_ENABLED && y <= ci.h - 3 && !nearOrigin(x, z) && isCave(x, y, z)) return -1
+    return oreFor(x, y, z)
+  }
+  if (y === top) return surfaceBlockFor(ci)
+  if (ci.mh > 3) return (ci.snowCap && y === top - 1) ? SNOW : STONE
+  return (ci.biome === "desert" ? SAND : DIRT)
+}
+
+function verifyStart() {
+  if (!modLoaded) { api.setTimeout(verifyStart, 500); return }
+  // 999×999 전체를 한 번에 준비하지 않습니다.
+  try { api.storage.set("surv_phase", "verify") } catch (e) {}
+  saveModifiedShards(40)
+  verifyZones = []
+  if (CAVES_ENABLED) {
+    for (let i = 0; i < CAVE_ENTRANCES.length; i++) {
+      const e = CAVE_ENTRANCES[i]
+      const ci = columnInfo(e.x, e.z)
+      if (ci.isWater) continue
+      let watery = false
+      let lo = ci.top, hi = ci.top
+      for (let k = 1; k <= 15; k++) {
+        const t = columnInfo(e.x + k, e.z)
+        if (t.isWater) { watery = true; break }
+        if (t.top < lo) lo = t.top
+        if (t.top > hi) hi = t.top
+      }
+      if (watery) continue
+      if (hi - lo > 6) continue
+      let touched = false
+      for (let xx = e.x; xx <= e.x + 15 && !touched; xx++) {
+        for (let zz = e.z - 2; zz <= e.z + 3; zz++) {
+          if (isModified(xx, zz)) { touched = true; break }
+        }
+      }
+      if (touched) continue
+      verifyZones.push({ x0: e.x, x1: e.x + 15, z0: e.z - 2, z1: e.z + 3 })
+    }
+  }
+  verifyPass = 1
+  verifyTotalFixed = 0
+  verifyActive = true
+  updateScoreboard()
+  api.chat.sendMessage(api.MessageType.YELLOW, "맵 검증 시작 (전 깊이 — 최대 " + VERIFY_MAX_PASSES + "회 자동 보수, 플레이어 건축물·점유 컬럼은 검사 제외)")
+  startPass()
+}
+
+function startPass() {
+  verifyX = -HALF
+  verifyZ = -HALF
+  verifyScanned = 0
+  verifyMissing = 0
+  verifyLastQ = 0
+  if (CAVES_ENABLED) {
+    const entOps = []
+    for (let i = 0; i < CAVE_ENTRANCES.length; i++) {
+      emitEntrance(entOps, CAVE_ENTRANCES[i].x, CAVE_ENTRANCES[i].z)
+    }
+    if (entOps.length > 0) flushOps(entOps, 0, null)
+  }
+  verifyPaused = true
+  api.setTimeout(() => { verifyPaused = false }, 2500)
+}
+
+function inVerifySkip(x, z) {
+  for (let i = 0; i < verifyZones.length; i++) {
+    const zo = verifyZones[i]
+    if (x >= zo.x0 && x <= zo.x1 && z >= zo.z0 && z <= zo.z1) return true
+  }
+  return false
+}
+
+function verifyPercent() {
+  return Math.min(99, Math.floor((verifyScanned / TOTAL_COLS) * 100))
+}
+
+function verifyTick() {
+  if (!modLoaded) return
+  collectOccupiedColumns() // ★v3.7.1: 이 틱에 플레이어가 서 있는 컬럼 갱신
+  let reads = 0
+  let used = 0
+  const colOps = []
+  while (verifyZ <= HALF && reads < VERIFY_READS_PER_TICK && used < VERIFY_OPS_PER_TICK) {
+    const ci = columnInfo(verifyX, verifyZ)
+    if (!inVerifySkip(verifyX, verifyZ) && !isModified(verifyX, verifyZ) && !isOccupied(verifyX, verifyZ)) {
+      const maxY = ci.isWater ? WATER_LEVEL : ci.top
+      let broken = false
+      for (let y = BASE_Y; y <= maxY; y++) {
+        const exp = expectedAt(verifyX, verifyZ, ci, y)
+        if (exp < 0) continue
+        reads++
+        if (api.getBlock(verifyX, y, verifyZ) !== exp) { broken = true; break }
+      }
+      if (broken) {
+        verifyMissing++
+        // 사전 준비된 영역 안에서만 검증·보수합니다.
+        colOps.length = 0
+        try { emitColumn(verifyX, verifyZ, colOps) } catch (e) {}
+        for (let i = 0; i < colOps.length; i++) {
+          const o = colOps[i]
+          try { api.setBlock(o[0], o[1], o[2], o[3]) } catch (e) {}
+        }
+        used += colOps.length
+      }
+    }
+    verifyScanned++
+    verifyX++
+    if (verifyX > HALF) { verifyX = -HALF; verifyZ++ }
+  }
+  const q = Math.floor(verifyPercent() / 25)
+  if (q > verifyLastQ) {
+    verifyLastQ = q
+    api.chat.sendMessage(api.MessageType.YELLOW, "맵 검증 " + verifyPass + "차... " + verifyPercent() + "%")
+    updateScoreboard()
+  }
+  if (verifyZ > HALF) endPass()
+}
+
+function endPass() {
+  verifyTotalFixed += verifyMissing
+  if (verifyMissing === 0) {
+    verifyActive = false
+    mapReady = true
+    try {
+      api.storage.set("surv_gen_done", TERRAIN_VERSION)
+      api.storage.delete("surv_phase")
+      clearGenProgress()
+    } catch (e) {}
+    updateScoreboard()
+    api.chat.sendMessage(api.MessageType.GREEN, "맵 100% 완성! 전 깊이 검증 통과 (누적 보수 " + verifyTotalFixed + "칸) — 생존 시작!")
+  } else if (verifyPass >= VERIFY_MAX_PASSES) {
+    verifyActive = false
+    mapReady = true
+    updateScoreboard()
+    api.chat.sendMessage(api.MessageType.YELLOW, "맵 생성 완료 (누적 보수 " + verifyTotalFixed + "칸, 잔여 구멍 " + verifyMissing + "칸) — 재시작 시 검증부터 자동 재수리됩니다. 생존 시작!")
+  } else {
+    api.chat.sendMessage(api.MessageType.YELLOW, "검증 " + verifyPass + "차: 구멍 " + verifyMissing + "칸 자동 보수 — " + (verifyPass + 1) + "차 재검증...")
+    verifyPass++
+    startPass()
+  }
+}
+
+// ---------- 스폰 플랫폼 / 밴 감옥 ----------
+function buildSpawnPlatform() {
+  for (let dx = -4; dx <= 4; dx++) {
+    for (let dz = -4; dz <= 4; dz++) {
+      api.setBlock(dx, SPAWN_Y, dz, GRASSY_DIRT)
+      api.setBlock(dx, SPAWN_Y + 1, dz, 0)
+      api.setBlock(dx, SPAWN_Y + 2, dz, 0)
+    }
+  }
+}
+
+function buildBanSpot() {
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dy = 0; dy <= 2; dy++) {
+        api.setBlock(BAN_POS.x + dx, BAN_POS.y + dy, BAN_POS.z + dz, 0)
+      }
+      api.setBlock(BAN_POS.x + dx, BAN_POS.y - 1, BAN_POS.z + dz, STONE)
+    }
+  }
+  api.setBlock(BAN_POS.x, BAN_POS.y, BAN_POS.z + 2, TORCH)
+}
+
+// ---------- XP / 레벨 ----------
+function levelOf(xp) { return Math.floor(xp / XP_PER_LEVEL) + 1 }
+
+function loadXp(player) {
+  let v = null
+  try { v = api.storage.get("surv_xp_" + player.id) } catch (e) { v = null }
+  xpMap[player.id] = (typeof v === "number" && v >= 0) ? Math.floor(v) : 0
+}
+
+function showXpBar(player) {
+  const xp = xpMap[player.id] || 0
+  const lv = levelOf(xp)
+  const prog = xp % XP_PER_LEVEL
+  player.setActionBar(
+    "[color:#FFD700]Lv." + lv + "[/color]  XP " + prog + "/" + XP_PER_LEVEL,
+    undefined, { pinned: true }
+  )
+}
+
+function addXp(player, amount) {
+  const before = levelOf(xpMap[player.id] || 0)
+  xpMap[player.id] = Math.max(0, (xpMap[player.id] || 0) + amount)
+  try { api.storage.set("surv_xp_" + player.id, xpMap[player.id]) } catch (e) {}
+  showXpBar(player)
+  const after = levelOf(xpMap[player.id])
+  if (after > before) {
+    player.sendTitle("레벨 업!", "Lv." + after + " 달성!", 0xFFD700)
+    player.playSound("random/orb", 0.6)
+    try { player.heal(player.getMaxHealth()) } catch (e) {}
+    api.chat.sendMessage(api.MessageType.YELLOW, player.name + " 님이 Lv." + after + " 달성!")
+  }
+}
+
+// ---------- 스코어보드 ----------
+function updateScoreboard() {
+  if (battleModeActive) { updateBoard(); return }
+  api.scoreboard.setLine(0, "접속자: " + api.players.size)
+  api.scoreboard.setLine(1, "몬스터: " + api.getMobCount() + "마리")
+  let st
+  if (mapReady) st = "맵 완성! (" + MAP_SIZE + "×" + MAP_SIZE + ")"
+  else if (isGenerated) st = "자연 지형 월드"
+  else if (verifyActive) st = "맵 검증 " + verifyPass + "차 " + verifyPercent() + "%"
+  else if (terrainBuilding) st = "지형 생성 중 " + terrainPercent() + "%"
+  else st = "준비 중..."
+  api.scoreboard.setLine(2, st)
+}
+
+// ---------- 권한 ----------
+function isOwner(p) {
+  if (p.isGameOwner()) return true
+  const owner = api.room.getOwnerId()
+  return owner !== null && p.id === owner
+}
+
+function isAdmin(p) {
+  if (isOwner(p)) return true
+  return adminList[p.id] !== undefined
+}
+
+function saveAdmins() { try { api.storage.set("surv_admins", adminList) } catch (e) {} }
+
+function giveStarterKit(p) {
+  try {
+    if (!p.hasItem(WOOD_PICKAXE)) p.giveItem(WOOD_PICKAXE, 1)
+    if (!p.hasItem(WOOD_SWORD)) p.giveItem(WOOD_SWORD, 1)
+    p.giveItem(BREAD, 3)
+    p.giveItem(TORCH, 5)
+  } catch (e) {}
+}
+
+function setupPlayer(p) {
+  p.setThrowItemsEnabled(true)
+  try { p.setGameMode("survival") } catch (e) {}
+  // 모든 플레이어 건축 허용
+  try { p.setCanBreak(true) } catch (e) {}
+  try { p.setCanPlace(true) } catch (e) {}
+  loadXp(p)
+  if (banned.has(p.id)) {
+    try { p.setPosition(BAN_POS.x, BAN_POS.y, BAN_POS.z) } catch (e) {}
+    p.setActionBar("[color:red]밴 상태: 지정 좌표 이동 불가[/color]", undefined, { pinned: true })
+  } else {
+    if (isAdmin(p) && !adminSurvivalOptOut.has(p.id)) {
+      try {
+        p.setGameMode("creative")
+        p.setInfiniteBlocks(true)
+      } catch (e) {}
+    }
+    showXpBar(p)
+  }
+  if (isAdmin(p)) {
+    p.sendMessage(api.MessageType.GREEN, "관리자: 크리에이티브 모드 자동 지원 (/서바이벌 <이름>으로 전환) | 명령어: /밴 <이름> | /밴해제 <이름> | /크리에이티브 <이름> | /서바이벌 <이름> | /위치1 | /위치2 | /채우기 <블록ID> | /되돌리기 | /관리자추가 <이름> | /관리자제거 <이름> | /관리자목록")
+  }
+  updateScoreboard()
+}
+
+// ---------- 월드에딧 상태 ----------
+function stateFor(id) {
+  if (!editState[id]) editState[id] = { pos1: null, pos2: null, undo: [] }
+  return editState[id]
+}
+
+function snapPos(pos) {
+  return { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) }
+}
+
+function adminMsg(player, type, text) {
+  player.sendMessage(type, text)
+}
+
+// ---------- 관리자 명령어 ----------
+function handleAdminCommand(player, cmd, args) {
+  const st = stateFor(player.id)
+
+  if (cmd === "/밴") {
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /밴 <플레이어이름>")
+    const target = api.getPlayer(name)
+    if (!target) return adminMsg(player, api.MessageType.RED, "플레이어를 찾을 수 없습니다: " + name)
+    if (isOwner(target)) return adminMsg(player, api.MessageType.RED, "방장은 밴할 수 없습니다.")
+    if (target.id === player.id) return adminMsg(player, api.MessageType.RED, "자기 자신은 밴할 수 없습니다.")
+    banList[target.id] = target.name
+    banned.add(target.id)
+    try { api.storage.set("surv_ban", banList) } catch (e) {}
+    if (api.players.has(target.id)) {
+      target.setPosition(BAN_POS.x, BAN_POS.y, BAN_POS.z)
+      target.setActionBar("[color:red]밴 상태: 지정 좌표 이동 불가[/color]", undefined, { pinned: true })
+      target.sendTitle("밴", "이동이 불가능합니다", 0xFF3333)
+    }
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + target.name + " 님이 밴되었습니다 (0,10,0 이동 불가)")
+
+  } else if (cmd === "/밴해제") {
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /밴해제 <플레이어이름>")
+    let foundId = null
+    for (const id in banList) {
+      if (banList[id] === name) { foundId = id; break }
+    }
+    if (foundId === null) return adminMsg(player, api.MessageType.RED, "밴 목록에 없는 플레이어입니다: " + name)
+    delete banList[foundId]
+    banned.delete(foundId)
+    try { api.storage.set("surv_ban", banList) } catch (e) {}
+    const target = api.players.get(foundId)
+    if (target) {
+      const sp = api.getSpawnPoint()
+      target.setPosition(sp.x, sp.y + 1, sp.z)
+      showXpBar(target)
+      target.sendTitle("밴 해제", "자유롭게 이동 가능", 0x50d500)
+    }
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + name + " 님의 밴이 해제되었습니다")
+
+  } else if (cmd === "/크리에이티브") {
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /크리에이티브 <플레이어이름>")
+    const target = api.getPlayer(name)
+    if (!target) return adminMsg(player, api.MessageType.RED, "플레이어를 찾을 수 없습니다: " + name)
+    target.setGameMode("creative")
+    try { target.setInfiniteBlocks(true) } catch (e) {}
+    adminSurvivalOptOut.delete(target.id)
+    target.sendTitle("크리에이티브 모드", "관리자가 변경했습니다", 0xFFD700)
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + target.name + " → 크리에이티브 모드")
+
+  } else if (cmd === "/서바이벌") {
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /서바이벌 <플레이어이름>")
+    const target = api.getPlayer(name)
+    if (!target) return adminMsg(player, api.MessageType.RED, "플레이어를 찾을 수 없습니다: " + name)
+    target.setGameMode("survival")
+    try { target.setInfiniteBlocks(false) } catch (e) {}
+    if (isAdmin(target)) adminSurvivalOptOut.add(target.id)
+    target.sendTitle("서바이벌 모드", "관리자가 변경했습니다", 0x50d500)
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + target.name + " → 서바이벌 모드")
+
+  } else if (cmd === "/관리자추가") {
+    if (!isOwner(player)) return adminMsg(player, api.MessageType.RED, "관리자 추가는 방장만 할 수 있습니다.")
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /관리자추가 <플레이어이름>")
+    const target = api.getPlayer(name)
+    if (!target) return adminMsg(player, api.MessageType.RED, "플레이어를 찾을 수 없습니다: " + name)
+    if (isOwner(target)) return adminMsg(player, api.MessageType.RED, "방장은 항상 관리자입니다.")
+    if (adminList[target.id] !== undefined) return adminMsg(player, api.MessageType.RED, target.name + " 님은 이미 관리자입니다.")
+    if (Object.keys(adminList).length >= ADMIN_LIMIT) {
+      return adminMsg(player, api.MessageType.RED, "관리자는 최대 " + ADMIN_LIMIT + "명까지 지정할 수 있습니다.")
+    }
+    adminList[target.id] = target.name
+    saveAdmins()
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + target.name + " 님이 관리자로 지정되었습니다 ("
+      + Object.keys(adminList).length + "/" + ADMIN_LIMIT + ")")
+    if (api.players.has(target.id)) {
+      target.sendTitle("관리자 지정", "크리에이티브 모드 자동 지원", 0xFFD700)
+      setupPlayer(target)
+    }
+
+  } else if (cmd === "/관리자제거") {
+    if (!isOwner(player)) return adminMsg(player, api.MessageType.RED, "관리자 제거는 방장만 할 수 있습니다.")
+    const name = args.join(" ")
+    if (!name) return adminMsg(player, api.MessageType.RED, "사용법: /관리자제거 <플레이어이름>")
+    let foundId = null
+    for (const id in adminList) {
+      if (adminList[id] === name) { foundId = id; break }
+    }
+    if (foundId === null) return adminMsg(player, api.MessageType.RED, "관리자 목록에 없는 플레이어입니다: " + name)
+    delete adminList[foundId]
+    adminSurvivalOptOut.delete(foundId)
+    saveAdmins()
+    api.chat.sendMessage(api.MessageType.YELLOW, "[관리자] " + name + " 님의 관리자 권한이 해제되었습니다")
+
+  } else if (cmd === "/관리자목록") {
+    const names = Object.keys(adminList).map(function (id) { return adminList[id] })
+    adminMsg(player, api.MessageType.GREEN, "관리자 (최대 " + ADMIN_LIMIT + "명): "
+      + (names.length ? names.join(", ") : "없음") + " + 방장")
+
+  } else if (cmd === "/위치1") {
+    st.pos1 = snapPos(player.position)
+    adminMsg(player, api.MessageType.GREEN, "위치1 설정: " + st.pos1.x + ", " + st.pos1.y + ", " + st.pos1.z)
+
+  } else if (cmd === "/위치2") {
+    st.pos2 = snapPos(player.position)
+    adminMsg(player, api.MessageType.GREEN, "위치2 설정: " + st.pos2.x + ", " + st.pos2.y + ", " + st.pos2.z)
+
+  } else if (cmd === "/채우기") {
+    const arg = args[0]
+    if (arg === undefined) return adminMsg(player, api.MessageType.RED, "사용법: /채우기 <블록ID> (예: /채우기 466)")
+    const id = Number(arg)
+    if (!Number.isInteger(id) || id < 0) return adminMsg(player, api.MessageType.RED, "블록 ID는 0 이상의 정수여야 합니다.")
+    if (id !== 0 && !BLOCK_IDS.has(id)) return adminMsg(player, api.MessageType.RED, "존재하지 않는 블록 ID입니다: " + id)
+    if (!st.pos1 || !st.pos2) return adminMsg(player, api.MessageType.RED, "먼저 /위치1 과 /위치2 를 설정하세요.")
+
+    const minX = Math.min(st.pos1.x, st.pos2.x), maxX = Math.max(st.pos1.x, st.pos2.x)
+    const minY = Math.min(st.pos1.y, st.pos2.y), maxY = Math.max(st.pos1.y, st.pos2.y)
+    const minZ = Math.min(st.pos1.z, st.pos2.z), maxZ = Math.max(st.pos1.z, st.pos2.z)
+    const vol = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1)
+    if (vol > 50000) return adminMsg(player, api.MessageType.RED, "영역이 너무 큽니다 (" + vol + "블록). 최대 50,000블록")
+    if (Math.abs(minX) > 30000 || Math.abs(maxX) > 30000 || Math.abs(minY) > 30000
+      || Math.abs(maxY) > 30000 || Math.abs(minZ) > 30000 || Math.abs(maxZ) > 30000) {
+      return adminMsg(player, api.MessageType.RED, "좌표가 허용 범위(±30000)를 벗어났습니다.")
+    }
+
+    const from = { x: minX, y: minY, z: minZ }
+    const to = { x: maxX, y: maxY, z: maxZ }
+
+    try { api.world.prepareArea(from, to) } catch (e) {}
+
+    let template = null
+    try { template = api.copyBlocks(from, to) } catch (e) { template = null }
+    if (!template) return adminMsg(player, api.MessageType.RED, "스냅샷 생성 실패 (되돌리기 없이 진행할 수 없습니다)")
+
+    st.undo.push({ template: template, pos: from })
+    if (st.undo.length > 10) st.undo.shift()
+
+    enqueue(() => {
+      try {
+        api.fillBlocks(from, to, id, undefined, {
+          onDone: () => {
+            buildDone()
+            if (api.players.has(player.id)) {
+              adminMsg(player, api.MessageType.GREEN, "채우기 완료: " + vol + "블록 → 블록ID " + id)
+            }
+          }
+        })
+      } catch (e) {
+        buildDone()
+        if (api.players.has(player.id)) {
+          adminMsg(player, api.MessageType.RED, "채우기 실패 (빌드 대기열 포화). 잠시 후 다시 시도하세요.")
+        }
+      }
+    })
+    adminMsg(player, api.MessageType.YELLOW, "채우기 요청 접수: " + vol + "블록 → 블록ID " + id)
+
+  } else if (cmd === "/되돌리기") {
+    const entry = st.undo.pop()
+    if (!entry) return adminMsg(player, api.MessageType.RED, "되돌릴 작업이 없습니다.")
+    enqueue(() => {
+      try {
+        api.pasteBlocks(entry.template, entry.pos, {
+          onDone: () => {
+            buildDone()
+            if (api.players.has(player.id)) {
+              adminMsg(player, api.MessageType.GREEN, "되돌리기 완료")
+            }
+          }
+        })
+      } catch (e) {
+        buildDone()
+        if (api.players.has(player.id)) {
+          adminMsg(player, api.MessageType.RED, "되돌리기 실패 (빌드 대기열 포화). 잠시 후 다시 시도하세요.")
+        }
+      }
+    })
+    adminMsg(player, api.MessageType.YELLOW, "되돌리기 요청 접수")
+  }
+}
+
+const KNOWN_COMMANDS = {
+  "/밴": true, "/밴해제": true, "/크리에이티브": true, "/서바이벌": true,
+  "/위치1": true, "/위치2": true, "/채우기": true, "/되돌리기": true,
+  "/관리자추가": true, "/관리자제거": true, "/관리자목록": true
+}
+
+api.on("chat", (player, message, cancel) => {
+  const msg = message.trim()
+  if (msg.length === 0 || msg.charAt(0) !== "/") return
+  const parts = msg.split(/\s+/)
+  if (!KNOWN_COMMANDS[parts[0]]) return
+  cancel()
+  if (!isAdmin(player)) {
+    player.sendMessage(api.MessageType.RED, "관리자 전용 명령어입니다.")
+    return
+  }
+  if (banned.has(player.id)) {
+    player.sendMessage(api.MessageType.RED, "밴 상태에서는 명령어를 사용할 수 없습니다.")
+    return
+  }
+  try { handleAdminCommand(player, parts[0], parts.slice(1)) } catch (e) { api.log("명령어 오류:", e) }
+})
+
+// ---------- 밴 상태: 이동 불가 ----------
+api.on("playerMove", (player, from, to) => {
+  if (!banned.has(player.id)) return
+  const dx = Math.abs(to.x - BAN_POS.x)
+  const dy = Math.abs(to.y - BAN_POS.y)
+  const dz = Math.abs(to.z - BAN_POS.z)
+  if (dx > 1.2 || dz > 1.2 || dy > 1.5) {
+    player.setPosition(BAN_POS.x, BAN_POS.y, BAN_POS.z)
+  }
+})
+
+// ---------- 블록 파괴/설치/폭발 → 건축물 보호 기록 ----------
+api.on("breakBlock", (player, coords, cancel) => {
+  if (coords.y === BAN_POS.y - 1
+    && Math.abs(coords.x - BAN_POS.x) <= 2
+    && Math.abs(coords.z - BAN_POS.z) <= 2) {
+    cancel()
+    return
+  }
+  if (coords.y === BASE_Y) { // 베드락 보호 (추락사 구멍 방지)
+    cancel()
+    return
+  }
+  markModified(coords.x, coords.z)
+})
+
+api.on("placeBlock", (player, coords, blockId, cancel) => {
+  markModified(coords.x, coords.z)
+})
+
+api.on("beforeExplosion", (ex, cancel, keepBlocks) => {
+  if (!ex || !ex.destroyBlocks) return
+  const rr = Math.min(9, Math.ceil(ex.radius || 0)) + 1
+  for (let dx = -rr; dx <= rr; dx++) {
+    for (let dz = -rr; dz <= rr; dz++) {
+      if (dx * dx + dz * dz > rr * rr) continue
+      markModified(ex.x + dx, ex.z + dz)
+    }
+  }
+})
+
+// ---------- XP 상점 NPC ----------
+let shopNpcPos = null
+
+function spawnShopNpc(x, y, z) {
+  shopNpcPos = { x: x, y: y, z: z }
+  if (shopNpcId !== null) return
+  try {
+    shopNpcId = api.npc.spawn({
+      name: "판매상",
+      position: { x: x, y: y, z: z },
+      preset: "salesman",
+      topLine: { text: "XP 상점", color: "#FFD700" },
+      lookAtViewer: true,
+      interact: { kind: "script" }
+    })
+  } catch (e) {
+    shopNpcId = null
+    api.log("상점 NPC 생성 실패:", e)
+  }
+}
+
+function openShop(player) {
+  if (shopNpcId === null) {
+    player.sendMessage(api.MessageType.RED, "상점이 아직 준비되지 않았습니다.")
+    return null
+  }
+  const xp = xpMap[player.id] || 0
+  const text = "현재 XP: " + xp + "\n살 물건을 고르세요. (구매 후에도 창이 열려 있습니다)"
+  const id = player.ui.openDialog({
+    npcId: shopNpcId,
+    text: text,
+    choices: SHOP_ITEMS.map(it => it.label)
+  })
+  if (id !== null) openShopDialog[player.id] = id
+  return id
+}
+
+api.on("npcInteract", (npcId, player) => {
+  if (npcId !== shopNpcId) return
+  if (banned.has(player.id)) {
+    player.sendMessage(api.MessageType.RED, "밴 상태에서는 상점을 이용할 수 없습니다.")
+    return
+  }
+  api.npc.say(shopNpcId, "어서 오세요! XP로 물건을 살 수 있어요.", 3000, { player: player })
+  openShop(player)
+})
+
+api.on("dialogChoice", (player, dialogId, choiceIndex) => {
+  if (openShopDialog[player.id] !== dialogId) return
+  delete openShopDialog[player.id]
+  const reopen = () => {
+    player.setTimeout(() => {
+      if (!api.players.has(player.id)) return
+      openShop(player)
+    }, 1700)
+  }
+  const item = SHOP_ITEMS[choiceIndex]
+  if (!item) return
+  const xp = xpMap[player.id] || 0
+  if (xp < item.cost) {
+    player.sendMessage(api.MessageType.RED, "XP가 부족합니다 (" + item.cost + " XP 필요)")
+    reopen()
+    return
+  }
+  addXp(player, -item.cost)
+  try { player.giveItemOrDrop(item.itemId, item.qty) } catch (e) {}
+  player.playSound("random/orb", 0.5)
+  player.sendMessage(api.MessageType.GREEN, item.label + " 구매 완료!")
+  reopen()
+})
+
+api.on("dialogClose", (player, dialogId) => {
+  if (openShopDialog[player.id] === dialogId) delete openShopDialog[player.id]
+})
+
+// ---------- 몬스터 스폰 ----------
+function pickMobType(underground) {
+  const r = Math.random()
+  if (underground) {
+    if (r < 0.40) return MOB_POOL[2]
+    if (r < 0.70) return MOB_POOL[1]
+    return GLOOMMAW
+  }
+  if (r < 0.30) return MOB_POOL[0]
+  if (r < 0.55) return MOB_POOL[1]
+  if (r < 0.80) return MOB_POOL[2]
+  return GLOOMMAW
+}
+
+api.setInterval(() => {
+  try {
+    if (!mapReady || battleModeActive) return
+    const alive = []
+    for (const [, p] of api.players) {
+      try { if (p.isAlive()) alive.push(p) } catch (e) {}
+    }
+    updateScoreboard()
+
+    const limit = api.getMobLimit()
+    const target = Math.min(limit - 2, 4 + alive.length * 3)
+    let toSpawn = Math.min(2, target - api.getMobCount())
+    while (toSpawn > 0) {
+      toSpawn--
+      if (alive.length === 0) break
+      const p = alive[Math.floor(Math.random() * alive.length)]
+      const ang = Math.random() * Math.PI * 2
+      const dist = 14 + Math.random() * 14
+      const x = clamp(Math.round(p.position.x + Math.cos(ang) * dist), -HALF + 4, HALF - 4)
+      const z = clamp(Math.round(p.position.z + Math.sin(ang) * dist), -HALF + 4, HALF - 4)
+
+      let candY = null
+      let underground = false
+      let airCheck = false
+      if (isGenerated) {
+        const sy = api.world.getSurfaceY(x, z)
+        if (sy !== null && sy !== undefined) {
+          underground = p.position.y < sy - 2
+          candY = underground ? Math.round(p.position.y) : sy + 1
+        } else {
+          candY = Math.round(p.position.y) + 1
+          airCheck = true
+        }
+      } else {
+        const sy = surfaceYAt(x, z)
+        if (sy === null) continue
+        underground = p.position.y < sy - 2
+        candY = underground ? Math.round(p.position.y) : sy + 1
+      }
+      if (underground || airCheck) {
+        if (api.getBlock(x, candY, z) !== 0) continue
+        if (api.getBlock(x, candY + 1, z) !== 0) continue
+      }
+      api.trySpawnMob(pickMobType(underground), x, candY, z)
+    }
+  } catch (e) { api.log("몹 스폰 오류:", e) }
+}, MOB_CHECK_MS)
+
+// ---------- 몬스터 처치 → 폭죽(총 킬) + XP + 코인 드랍 ----------
+api.on("mobDeath", (mob, killer, cause) => {
+  try {
+    api.playParticleEffect({
+      presetId: "hit",
+      position: { x: mob.x, y: mob.y + 1, z: mob.z },
+      count: 10
+    })
+  } catch (e) {}
+
+  let gunKill = false
+  if (cause && cause.type === "gun") {
+    gunKill = true
+  } else if (killer && api.players.has(killer.id)) {
+    try {
+      const held = killer.getHeldItem()
+      if (held && GUN_IDS.has(held.id)) gunKill = true
+    } catch (e) {}
+  }
+  if (gunKill) spawnFirework(mob.x, mob.y, mob.z)
+
+  if (Math.random() < 0.2) {
+    try { api.spawnDropItem(CUBE_COIN, 1, mob.x, mob.y + 1, mob.z, 0, 4, 0) } catch (e) {}
+  }
+  if (killer && api.players.has(killer.id)) {
+    addXp(killer, XP_PER_KILL)
+  }
+})
+
+api.on("playerDeath", (player, killer, cause) => {
+  if (cause && cause.type === "gun") {
+    try {
+      spawnFirework(player.position.x, player.position.y, player.position.z)
+    } catch (e) {}
+  }
+})
+
+api.on("dropPickup", (player, itemId, quantity, cancel) => {
+  if (itemId === CUBE_COIN) {
+    addXp(player, 5 * quantity)
+    player.playSound("random/orb", 0.4)
+  }
+})
+
+// ---------- 입장 / 퇴장 / 리스폰 ----------
+api.on("join", (player) => {
+  try {
+    applyWeaponSettings()
+    if (shopNpcId === null && shopNpcPos !== null) {
+      spawnShopNpc(shopNpcPos.x, shopNpcPos.y, shopNpcPos.z)
+    }
+    player.sendTitle("커스텀 서바이벌", "몬스터를 잡아 XP를 모으세요!", 0x50d500)
+    setupPlayer(player)
+    if (!banned.has(player.id)) giveStarterKit(player)
+  } catch (e) { api.log("join 처리 오류:", e) }
+})
+
+api.on("leave", (player) => {
+  try {
+    delete xpMap[player.id]
+    delete editState[player.id]
+    delete openShopDialog[player.id]
+    adminSurvivalOptOut.delete(player.id)
+    saveModifiedShards(40) // 건축물 보호 기록 즉시 저장
+    updateScoreboard()
+  } catch (e) {}
+})
+
+api.on("playerRespawn", (player) => {
+  try {
+    if (banned.has(player.id)) {
+      player.setPosition(BAN_POS.x, BAN_POS.y, BAN_POS.z)
+      player.setActionBar("[color:red]밴 상태: 지정 좌표 이동 불가[/color]", undefined, { pinned: true })
+    } else {
+      showXpBar(player)
+      try { player.giveItem(BREAD, 2) } catch (e) {}
+      try {
+        if (!player.hasItem(WOOD_PICKAXE)) player.giveItem(WOOD_PICKAXE, 1)
+        if (!player.hasItem(WOOD_SWORD)) player.giveItem(WOOD_SWORD, 1)
+      } catch (e) {}
+    }
+  } catch (e) {}
+})
+
+// ---------- 틱 처리: 관리자 큐 감시 + 지형 스트리밍 + 검증 ----------
+api.on("tick", () => {
+  tickCount++
+  if (queueBusy && tickCount - queueStartTick > 150) {
+    queueBusy = false
+    pumpQueue()
+  }
+  if (terrainBuilding) terrainTick()
+  else if (verifyActive && !verifyPaused) verifyTick()
+})
+
+// ---------- 무기/피해 설정 ----------
+function applyWeaponSettings() {
+  try { api.setWeaponsEnabled(true) } catch (e) {}
+  try { api.setWeaponAmmoInfinite(!battleModeActive) } catch (e) {}
+  try { api.setWeaponBlockBreakingEnabled(false) } catch (e) {}
+}
+
+// ---------- ★v3.7.1 안전 시작 유틸 ----------
+// 시작 단계 하나가 실패해도 스크립트 전체가 죽지 않게 감쌈.
+// 실패한 단계는 콘솔에 [시작 오류]로 기록되고 나머지는 계속 실행됩니다.
+function safeStep(name, fn) {
+  try { fn() } catch (e) { api.log("[시작 오류] " + name + ":", e) }
+}
+
+// 저장(재시작) 직후 플레이어 보호: 완전 회복 + 10초 피해 저항 90%
+function protectOnlinePlayers() {
+  for (const [, p] of api.players) {
+    try {
+      if (!p.isAlive()) continue
+      p.heal(p.getMaxHealth())
+      p.applyStatusEffect(api.StatusEffect.DAMAGE_RESISTANCE, 10000, 9)
+    } catch (e) {}
+  }
+}
+
+// ---------- 시작 ----------
+safeStep("게임 옵션", () => {
+  api.setGameOption("hostileMobs", false)      // 자연 스폰 끔 → 좀비 3종+Gloommaw만 생성
+  api.setGameOption("damage", true)            // 총알 발사 보장
+  api.setGameOption("keepInventory", false)    // 죽으면 드롭 → 총 줍기 가능
+})
+safeStep("무기 설정", applyWeaponSettings)
+api.setInterval(applyWeaponSettings, 10000)
+api.setInterval(() => { try { saveModifiedShards(40) } catch (e) {} }, 5000)
+safeStep("UI/음악/스코어보드", () => {
+  api.ui.setKillfeedEnabled(true)
+  api.setAmbienceMusic(api.Ambience.FOREST)
+  api.scoreboard.setTitle("커스텀 서바이벌")
+  api.scoreboard.setLine(3, "총기: XP 상점(판매상) | 제작: 검·곡괭이·방어구")
+})
+safeStep("제작 레시피 등록", () => {
+  api.crafting.removeAll()
+  for (const r of RECIPES) api.crafting.addRecipe(r)
+})
+safeStep("NPC 초기화", () => api.npc.removeAll())
+safeStep("밴 감옥 정비", buildBanSpot)
+
+let worldType = "platform"
+safeStep("월드 보더", () => {
+  worldType = api.world.getType()
+  api.world.setBorder({ shape: "circle", size: worldType === "generated" ? HALF + 10 : BORDER_SIZE })
+})
+
+if (worldType === "generated") {
+  safeStep("생성형 월드 초기화", () => {
+    isGenerated = true
+    mapReady = true
+    const prepared = api.world.prepareArea({ x: -128, y: 0, z: -128 }, { x: 127, y: 96, z: 127 })
+    if (!prepared) api.log("prepareArea 실패 — 안전 스폰 탐색이 제한될 수 있습니다")
+    const sp = api.world.findSafeSpawn({ x: 0, z: 0 }) || api.world.findSafeSpawn()
+    if (sp) {
+      api.setSpawnPoint(sp.x, sp.y, sp.z)
+      spawnShopNpc(sp.x + 3, sp.y, sp.z + 3)
+    }
+    api.chat.sendMessage(api.MessageType.YELLOW, "이 방은 생성형 월드라 자연 지형을 사용합니다 (커스텀 맵은 빈 평지/플랫폼 방에서 만들어집니다)")
+  })
+} else {
+  safeStep("사망선/유체 설정", () => {
+    api.setDeathLine(5)
+    api.setGameOption("fluidFlow", false)
+  })
+  safeStep("스폰 플랫폼", () => {
+    buildSpawnPlatform()
+    api.setSpawnPoint(0, SPAWN_Y + 1, 0)
+  })
+  safeStep("상점 NPC 스폰", () => spawnShopNpc(4, SPAWN_Y + 1, 4))
+  safeStep("건축물 보호 목록 로드", () => loadModifiedShards())
+  safeStep("맵 상태 확인", () => {
+    let doneVer = null
+    let phase = null
+    try { doneVer = api.storage.get("surv_gen_done") } catch (e) {}
+    try { phase = api.storage.get("surv_phase") } catch (e) {}
+    if (doneVer === TERRAIN_VERSION) {
+      mapReady = true
+      updateScoreboard()
+      api.chat.sendMessage(api.MessageType.GREEN, "완성된 맵을 불러왔습니다 (" + MAP_SIZE + "×" + MAP_SIZE + " 서바이벌 지형) — 건축물 보호 활성")
+    } else if (phase === "verify") {
+      api.chat.sendMessage(api.MessageType.YELLOW, "지형 생성 완료 상태 — 검증부터 재개합니다 (플레이어 건축물 보호)")
+      loadModifiedShards(() => verifyStart())
+    } else {
+      api.chat.sendMessage(api.MessageType.YELLOW, "맵 영역 로딩 중... (" + MAP_SIZE + "×" + MAP_SIZE + " · 청크 준비)")
+      prepareAndStart()
+    }
+  })
+}
+
+// ★v3.7.1: 저장으로 재시작된 직후에도 플레이어가 죽지 않게 보호
+safeStep("재시작 플레이어 보호", protectOnlinePlayers)
+
+safeStep("접속 중 플레이어 세팅", () => {
+  for (const [, p] of api.players) {
+    try {
+      setupPlayer(p)
+      if (!banned.has(p.id)) giveStarterKit(p)
+    } catch (e) { api.log("플레이어 세팅 오류:", e) }
+  }
+})
+safeStep("스코어보드 갱신", updateScoreboard)
+
+// ---------- 청크 로딩 → 생성 시작 ----------
+function prepareAndStart() {
+  let i = 0
+  const step = () => {
+    if (i < PREPARE_QUADS.length) {
+      const q = PREPARE_QUADS[i++]
+      try { api.world.prepareArea(q.from, q.to) } catch (e) {
+        api.log("청크 준비 경고:", i, e)
+      }
+      api.setTimeout(step, 250)
+    } else {
+      api.chat.sendMessage(api.MessageType.YELLOW, "999×999 영역 준비 완료. 지형 생성을 시작합니다.")
+      beginTerrain()
+    }
+  }
+  step()
+}
+
+function beginTerrain() {
+  let prog = null
+  try { prog = api.storage.get("surv_gen") } catch (e) { prog = null }
+  if (prog && prog.v === TERRAIN_VERSION && typeof prog.ring === "number" && prog.ring <= HALF) {
+    genRing = clamp(prog.ring | 0, 0, HALF)
+    genIdx = Math.max(0, prog.idx | 0)
+    colsDone = Math.max(0, prog.cols | 0)
+    lastDecile = -1
+    updateScoreboard()
+    api.chat.sendMessage(api.MessageType.YELLOW, "지형 생성 재개: " + terrainPercent() + "%부터 이어서 만듭니다")
+  } else {
+    genRing = 0
+    genIdx = 0
+    colsDone = 0
+    lastDecile = -1
+    clearGenProgress()
+    updateScoreboard()
+    api.chat.sendMessage(api.MessageType.YELLOW, "지형 생성 시작 (" + MAP_SIZE + "×" + MAP_SIZE + " · 생성 약 3분 + 전 깊이 검증 약 1~2분) — 건축은 처음부터 가능하며 플레이어가 만진 컬럼은 자동 보호됩니다")
+  }
+  loadModifiedShards(() => { terrainBuilding = true })
+}
+
+const BR = {
+  min: -499, max: 499,
+  lobby: { x: 0, y: 38, z: 0 },
+  state: "LOBBY",
+  mode: "SOLO",
+  countdown: 0,
+  round: 0,
+  elapsed: 0,
+  radius: 470,
+  zoneStage: 0,
+  zonePhaseElapsed: 0,
+  zoneShrinkElapsed: 0,
+  zoneShrinkStart: 470,
+  alive: new Set(),
+  kills: {},
+  deaths: {},
+  teams: {},
+  lootTimer: 0,
+  supplyTimer: 0,
+  winner: null,
+  tick: 0,
+  plane: { active:false, x:-470, z:0, y:300, speed:2.6 },
+  passengers: new Set(),
+  falling: new Set(),
+  parachutes: new Set(),
+  lootQueue: []
+};
+
+const GUNS = [1141,1143,1144,1145,1146,1147,1148,1149,1150,1151,1153,1155,1156,1157,1158,1161,1163,1164,1167,1168,1169];
+const ARMOR = [870,869,871,868,874,873,875,872,882,881,883,880];
+const FOOD = [863,865,867,1314,859,860,861];
+const LOOT = [
+  {id:1142,w:14},{id:1141,w:9},{id:1145,w:10},{id:1151,w:9},
+  {id:1147,w:12},{id:1150,w:10},{id:1146,w:5},{id:1143,w:2},
+  {id:1155,w:5},{id:1169,w:4},{id:1144,w:3},{id:1157,w:8},
+  {id:1158,w:4},{id:1164,w:5},{id:1168,w:8},{id:1153,w:4},
+  {id:1156,w:3},{id:1163,w:1},{id:863,w:14},{id:1314,w:10},
+  {id:870,w:4},{id:874,w:6},{id:882,w:2},{id:869,w:4},
+  {id:873,w:6},{id:881,w:2},{id:868,w:4},{id:872,w:6}
+];
+
+const ZONE_PHASES = [
+  { wait: 90, radius: 360, shrink: 45 },
+  { wait: 75, radius: 250, shrink: 40 },
+  { wait: 60, radius: 160, shrink: 35 },
+  { wait: 45, radius: 90, shrink: 30 },
+  { wait: 30, radius: 35, shrink: 25 }
+];
+
+const FEATURE_CATALOG_100 = [
+  "999x999 논리 맵 경계","로비 대기","라운드 상태 머신","운영자 수동 시작","자동 카운트다운",
+  "솔로 모드","듀오 모드","스쿼드 모드","팀 생성","팀원 식별","팀킬 방지",
+  "최후 생존자 판정","생존자 수 집계","킬 집계","데스 집계","승리 기록",
+  "관전 전환","재접속 대기 상태","라운드 종료 화면","다음 라운드 초기화",
+  "안전 구역","단계별 자기장","자기장 축소","자기장 외부 피해","최종 원형 구역",
+  "랜덤 루팅","총기 루팅","회복 아이템 루팅","방어구 루팅","보급품 드롭",
+  "보급품 알림","무기 종류 테이블","희귀도 가중치","랜덤 스폰 지점","안전 지형 탐색",
+  "인벤토리 초기화","무기 지급","방어구 지급","아이템 수량 제한","드롭 아이템 정리",
+  "PvP 활성화","낙하 피해 설정","자연 회복 제어","무한 탄약 비활성화","무기 피해 배율",
+  "총알 최대 피해 제한","블록 파괴 제한","블록 설치 제한","텔레포트 제한","게임 옵션 초기화",
+  "모바일 HUD","생존자 바","자기장 거리 표시","킬피드","명령어 도움말",
+  "상태 확인 명령","시작 명령","모드 선택 명령","보급품 명령","관전자 안내",
+  "라운드 타이머","경기 시간 표시","점수판","플레이어 목록","킬 순위",
+  "날씨 프리셋","시간대 고정","환경 조명","구름 설정","배경 음악",
+  "이동 물리 엔진 연동","중력 엔진 연동","점프 엔진 연동","충돌 엔진 연동","기본 총기 엔진 연동",
+  "경계 이탈 보정","안전 스폰 탐색","사망 이벤트 처리","리스폰 관전 처리","나가기 이벤트 처리",
+  "플레이어 수 검사","최소 인원 검사","라운드 중 입장 대기","서버 부하 제한 고려","틱 단위 처리",
+  "타이머 정리","중복 시작 방지","상태 동기화","오류 방어 검사","아이템 ID 검증",
+  "API 호출 제한 준수","월드 생성량 제한 준수","스크립트 크기 제한 고려","확장 가능한 전리품 테이블",
+  "확장 가능한 자기장 단계","확장 가능한 POI 데이터"
+];
+
+function msg(p, text, color) {
+  p.sendMessage(color === undefined ? api.MessageType.YELLOW : color, text);
+}
+function alivePlayers() {
+  const out = [];
+  for (const [, p] of api.players) if (BR.alive.has(p.id) && p.isAlive()) out.push(p);
+  return out;
+}
+function aliveCount() { return alivePlayers().length; }
+function isActive(p) { return BR.state === "MATCH" && BR.alive.has(p.id); }
+function teamOf(p) { return BR.teams[p.id] || null; }
+function areAllies(a, b) {
+  if (BR.mode === "SOLO") return false;
+  const ta = teamOf(a), tb = teamOf(b);
+  return !!ta && ta === tb;
+}
+function randomInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+function randomPosition() {
+  const x = randomInt(-470, 470), z = randomInt(-470, 470);
+  const y = isGenerated ? api.world.getSurfaceY(x, z) : surfaceYAt(x, z);
+  return { x, y: y === null || y === undefined ? 38 : y + 2, z };
+}
+function setLobbyPlayer(p) {
+  p.setSpectator(false);
+  p.setGameMode("survival");
+  p.setCanBreak(false);
+  p.setCanPlace(false);
+  p.setInfiniteBlocks(false);
+  p.setKeepInventory(false);
+  p.setNaturalRegen(false);
+  p.setMaxHealth(100);
+  p.setHealth(100);
+  p.clearInventory();
+  p.setPosition(BR.lobby.x + randomInt(-4,4), BR.lobby.y, BR.lobby.z + randomInt(-4,4));
+  p.setActionBar("배틀로얄 대기 중 | /br help");
+}
+function configurePlayer(p) {
+  p.setSpectator(false);
+  p.setGameMode("survival");
+  p.setCanBreak(false);
+  p.setCanPlace(false);
+  p.setInfiniteBlocks(false);
+  p.setKeepInventory(false);
+  p.setNaturalRegen(false);
+  p.setMaxHealth(100);
+  p.setHealth(100);
+  p.clearStatusEffects();
+  p.clearInventory();
+  p.setRespawnDelay(0);
+  p.setKnockbackMultiplier(1, 1);
+  p.setMoveSpeed(4.5);
+  p.setGravity(1);
+  p.setJumpSpeed(1);
+  p.giveItem(1142, 1); // Glock
+  p.giveItem(1314, 2); // Bread
+  const pos = randomPosition();
+  p.setPosition(pos.x, pos.y, pos.z);
+  p.setSpawnPoint(pos.x, pos.y, pos.z);
+  p.setActionBar("생존하라! 안전 구역 안으로 이동!");
+  p.ui.setBar({ id:"br_health", value:1, text:"BATTLE ROYALE", color:"#38d66b" });
+  p.ui.setWaypoint({ id:"br_center", position:{x:0,y:30,z:0}, text:"SAFE ZONE", color:"#43d9ff", showDistance:true });
+  p.ui.setButton({ id:"br_status", text:"상태", position:"top1", key:"H" });
+  p.ui.setButton({ id:"br_help", text:"도움말", position:"top2", key:"J" });
+}
+function clearPlayerUI(p) {
+  p.ui.removeBar("br_health");
+  p.ui.removeWaypoint("br_center");
+  p.ui.removeButton("br_status");
+  p.ui.removeButton("br_help");
+}
+function updateBoard() {
+  api.scoreboard.setTitle("BATTLE ROYALE");
+  api.scoreboard.setLine(0, "상태: " + BR.state);
+  api.scoreboard.setLine(1, "모드: " + BR.mode);
+  api.scoreboard.setLine(2, "생존: " + aliveCount());
+  api.scoreboard.setLine(3, "자기장: " + Math.floor(BR.radius));
+  api.scoreboard.setLine(4, "시간: " + BR.elapsed + "s");
+  api.scoreboard.setLine(5, "라운드: " + BR.round);
+}
+function updateHud() {
+  const list = alivePlayers();
+  for (const p of list) {
+    p.setActionBar("생존 " + list.length + " | 자기장 " + Math.floor(BR.radius) + "m | " + BR.elapsed + "초");
+  }
+  updateBoard();
+}
+function chooseMode(mode, p) {
+  if (BR.state !== "LOBBY") { msg(p, "경기 중에는 모드를 변경할 수 없습니다."); return; }
+  BR.mode = mode;
+  msg(p, "게임 모드: " + mode);
+}
+function makeTeams(players) {
+  BR.teams = {};
+  if (BR.mode === "SOLO") return;
+  const size = BR.mode === "DUO" ? 2 : 4;
+  let teamNo = 1;
+  for (let i = 0; i < players.length; i += size) {
+    const teamId = "br_" + teamNo++;
+    for (let j = i; j < Math.min(i + size, players.length); j++) BR.teams[players[j].id] = teamId;
+  }
+}
+function spawnLoot(count) {
+  for (let i = 0; i < count; i++) BR.lootQueue.push(LOOT[randomInt(0, LOOT.length - 1)]);
+}
+function processLootQueue() {
+  let n = 0;
+  while (n < 2 && BR.lootQueue.length) {
+    const item = BR.lootQueue.shift();
+    const pos = randomPosition();
+    if (pos.y !== null) {
+      try { api.spawnDropItem(item.id, 1, pos.x, pos.y, pos.z, randomInt(-2,2)/10, 0.25, randomInt(-2,2)/10); } catch (e) {}
+    }
+    n++;
+  }
+}
+function spawnSupply() {
+  const pos = randomPosition();
+  api.spawnDropItem(1143, 1, pos.x, pos.y + 12, pos.z, 0, -0.25, 0);
+  api.spawnDropItem(882, 1, pos.x + 1, pos.y + 1, pos.z, 0, 0, 0);
+  api.spawnDropItem(1185, 2, pos.x - 1, pos.y + 1, pos.z, 0, 0, 0);
+  api.createText3D({ text:"SUPPLY DROP", position:{x:pos.x,y:pos.y+3,z:pos.z}, color:"#ffcf33", fontSize:2, billboard:true, lifetimeMs:12000 });
+  api.chat.sendMessage(2, "보급품 투하! 대략 좌표 X:" + pos.x + " Z:" + pos.z);
+}
+
+function startPlanePhase(players) {
+  BR.plane = { active:true, x:-470, z:0, y:300, speed:2.6 };
+  BR.passengers = new Set(players.map(p => p.id));
+  BR.falling.clear();
+  BR.parachutes.clear();
+  for (const p of players) {
+    p.setGravity(1);
+    p.setMoveSpeed(4.5);
+    p.setPosition(BR.plane.x, BR.plane.y, BR.plane.z);
+    p.setActionBar("수송기 탑승 | /br jump 로 강하");
+  }
+  api.chat.sendMessage(2, "수송기 출발! /br jump 로 원하는 지점에서 강하하세요.");
+}
+function jumpFromPlane(p) {
+  if (BR.state !== "MATCH" || !BR.passengers.has(p.id)) {
+    msg(p, "현재 수송기에 탑승 중이 아닙니다.");
+    return;
+  }
+  BR.passengers.delete(p.id);
+  BR.falling.add(p.id);
+  p.setPosition(BR.plane.x, BR.plane.y - 2, BR.plane.z);
+  p.setGravity(0.42);
+  p.setMoveSpeed(4.5);
+  p.setActionBar("강하 중 | /br chute 로 낙하산 전개");
+  msg(p, "강하 시작!");
+}
+function deployParachute(p) {
+  if (BR.state !== "MATCH" || !BR.falling.has(p.id) || BR.parachutes.has(p.id)) {
+    msg(p, "낙하산을 펼칠 수 없는 상태입니다.");
+    return;
+  }
+  BR.parachutes.add(p.id);
+  p.setGravity(0.12);
+  p.setMoveSpeed(3.2);
+  p.setActionBar("낙하산 전개 | 천천히 하강합니다.");
+  msg(p, "낙하산 전개 완료!");
+}
+function tickPlaneAndParachutes() {
+  if (BR.state !== "MATCH" || BR.tick % 5 !== 0) return;
+  if (BR.plane.active) {
+    BR.plane.x += BR.plane.speed * 5;
+    for (const [, p] of api.players) {
+      if (BR.passengers.has(p.id) && p.isAlive()) {
+        p.setPosition(BR.plane.x, BR.plane.y, BR.plane.z);
+        p.setActionBar("수송기 이동 중 | X " + Math.floor(BR.plane.x) + " | /br jump");
+      }
+    }
+    if (BR.tick % 40 === 0) {
+      api.createText3D({ text:"BATTLE BUS", position:{x:BR.plane.x,y:BR.plane.y+5,z:BR.plane.z}, color:"#e8f2ff", fontSize:3, billboard:true, lifetimeMs:900 });
+    }
+    if (BR.plane.x >= 470) {
+      BR.plane.active = false;
+      for (const [, p] of api.players) if (BR.passengers.has(p.id)) jumpFromPlane(p);
+      api.chat.sendMessage(2, "수송기 경로 종료: 남은 탑승자가 자동 강하했습니다.");
+    }
+  }
+  if (BR.tick % 20 === 0) {
+    for (const id of BR.parachutes) {
+      const p = api.players.get(id);
+      if (p && p.isAlive()) {
+        api.createText3D({ text:"PARACHUTE", position:{x:p.position.x,y:p.position.y+3,z:p.position.z}, color:"#ffffff", fontSize:2, billboard:true, lifetimeMs:1100 });
+      }
+    }
+  }
+}
+function startMatch(byPlayer) {
+  if (!mapReady) { if (byPlayer) msg(byPlayer, "맵 생성·검증이 끝날 때까지 시작할 수 없습니다."); return; }
+  if (BR.state !== "LOBBY") { if (byPlayer) msg(byPlayer, "이미 시작된 경기입니다."); return; }
+  if (api.players.size < 2) { if (byPlayer) msg(byPlayer, "최소 2명이 필요합니다."); return; }
+  BR.state = "COUNTDOWN";
+  BR.countdown = 10;
+  api.sendTitle("BATTLE ROYALE", "10초 후 전투 시작", 0xffcc33);
+  api.setTimeout(function countdownStep() {
+    if (BR.state !== "COUNTDOWN") return;
+    BR.countdown--;
+    if (BR.countdown <= 0) beginMatch();
+    else {
+      api.sendTitle("시작까지 " + BR.countdown, "전투 준비", 0xffcc33);
+      api.setTimeout(countdownStep, 1000);
+    }
+  }, 1000);
+}
+function beginMatch() {
+  if (BR.state !== "COUNTDOWN") return;
+  const players = Array.from(api.players.values());
+  if (players.length < 2) { BR.state = "LOBBY"; api.sendTitle("취소됨", "플레이어 부족", 0xff5555); return; }
+  BR.state = "MATCH";
+  battleModeActive = true;
+  BR.round++;
+  BR.elapsed = 0;
+  BR.radius = 470;
+  BR.lootQueue = [];
+  BR.zoneStage = 0;
+  BR.zonePhaseElapsed = 0;
+  BR.zoneShrinkElapsed = 0;
+  BR.zoneShrinkStart = 470;
+  BR.alive = new Set(players.map(p => p.id));
+  BR.kills = {};
+  BR.deaths = {};
+  BR.winner = null;
+  makeTeams(players);
+  for (const p of players) configurePlayer(p);
+  startPlanePhase(players);
+  api.setGameOption("pvp", true);
+  api.setGameOption("damage", true);
+  api.setGameOption("fallDamage", true);
+  api.setGameOption("hunger", false);
+  api.setGameOption("hostileMobs", false);
+  api.setGameOption("tnt", false);
+  api.setGameOption("dynamite", false);
+  api.setGameOption("fireball", false);
+  api.setGameOption("snowballs", false);
+  api.setGameOption("blockDrops", false);
+  api.setGameOption("explosionBlockDamage", false);
+  api.setGameOption("explosionPlayerDamage", true);
+  api.setWeaponsEnabled(true);
+  api.setWeaponAmmoInfinite(false);
+  api.setWeaponBlockBreakingEnabled(false);
+  api.setWeaponDamageMultiplier(1);
+  api.setWeaponMaxDamagePerBullet(65);
+  api.setTeleportEnabled("spawn", false);
+  api.setTeleportEnabled("home", false);
+  api.setTeleportEnabled("player", false);
+  api.freezeTimeOfDay("day");
+  api.setCloudsEnabled(true);
+  api.setWeather("clear");
+  spawnLoot(48);
+  api.sendTitle("전투 시작!", "최후의 1팀이 승리합니다.", 0x44dd77);
+  updateHud();
+}
+function endMatch(winner) {
+  if (BR.state !== "MATCH") return;
+  BR.state = "END";
+  BR.winner = winner ? winner.name : "없음";
+  if (winner) {
+    api.leaderboard.board("br_wins").increment(winner.id, 1, winner.name);
+    winner.sendTitle("WINNER WINNER", "치킨 디너!", 0xffd447);
+    api.ui.addKillfeedLine({ killer:winner.name, victim:"", color:"#ffd447" });
+  } else api.sendTitle("경기 종료", "승자 없음", 0xff5555);
+  api.sendTitle("경기 종료", "승리: " + BR.winner, 0xffd447);
+  api.setTimeout(function resetAfterMatch() {
+    BR.state = "LOBBY";
+    battleModeActive = false;
+    BR.alive.clear();
+    BR.teams = {};
+    BR.plane.active = false;
+    BR.passengers.clear();
+    BR.falling.clear();
+    BR.parachutes.clear();
+    BR.radius = 470;
+    for (const [, p] of api.players) {
+      clearPlayerUI(p);
+      p.setSpectator(false);
+      p.setHealth(100);
+      p.clearInventory();
+      setLobbyPlayer(p);
+    }
+    api.world.clearBorder();
+    api.setTeleportEnabled("spawn", true);
+    api.setTeleportEnabled("home", true);
+    api.setTeleportEnabled("player", true);
+    api.sendTitle("로비 복귀", "다음 경기 대기 중", 0x44dd77);
+    updateBoard();
+  }, 12000);
+}
+function evaluateWinner() {
+  const living = alivePlayers();
+  if (living.length <= 1) { endMatch(living[0] || null); return; }
+  if (BR.mode !== "SOLO") {
+    const teams = {};
+    for (const p of living) teams[teamOf(p) || p.id] = p;
+    const keys = Object.keys(teams);
+    if (keys.length === 1) endMatch(living[0]);
+  }
+}
+function eliminate(p, killer) {
+  if (!BR.alive.has(p.id)) return;
+  BR.alive.delete(p.id);
+  BR.deaths[p.id] = (BR.deaths[p.id] || 0) + 1;
+  api.leaderboard.board("br_deaths").increment(p.id, 1, p.name);
+  if (killer && killer.id !== p.id) {
+    BR.kills[killer.id] = (BR.kills[killer.id] || 0) + 1;
+    api.leaderboard.board("br_kills").increment(killer.id, 1, killer.name);
+    api.ui.addKillfeedLine({ killer:killer.name, victim:p.name, color:"#ff5555" });
+    killer.showPopup({ text:"+1 KILL", color:"#ff5555", size:1.2 });
+  }
+  p.setSpectator(true);
+  p.setActionBar("탈락 | 관전 중");
+  p.sendTitle("탈락", "남은 생존자: " + aliveCount(), 0xff5555);
+  updateHud();
+  evaluateWinner();
+}
+function zoneTick() {
+  if (BR.state !== "MATCH") return;
+  BR.elapsed++;
+  const phase = ZONE_PHASES[BR.zoneStage];
+  if (phase) {
+    BR.zonePhaseElapsed++;
+    if (BR.zonePhaseElapsed > phase.wait) {
+      BR.zoneShrinkElapsed++;
+      const progress = Math.min(1, BR.zoneShrinkElapsed / phase.shrink);
+      BR.radius = BR.zoneShrinkStart + (phase.radius - BR.zoneShrinkStart) * progress;
+      if (progress >= 1) {
+        BR.radius = phase.radius;
+        BR.zoneStage++;
+        BR.zonePhaseElapsed = 0;
+        BR.zoneShrinkElapsed = 0;
+        BR.zoneShrinkStart = BR.radius;
+        if (BR.zoneStage >= ZONE_PHASES.length) BR.zoneStage = ZONE_PHASES.length - 1;
+      }
+    }
+  }
+  for (const p of alivePlayers()) {
+    const dx = p.position.x, dz = p.position.z;
+    const dist = Math.sqrt(dx*dx + dz*dz);
+    if (dist > BR.radius) {
+      p.damage(7, {});
+      p.setActionBar("자기장 밖! 초당 피해를 받고 있습니다.");
+    }
+  }
+  if (BR.elapsed % 5 === 0) updateHud();
+  if (BR.elapsed % 80 === 0) spawnSupply();
+}
+function handleCommand(p, raw) {
+  const parts = raw.trim().split(/\s+/);
+  const cmd = (parts[1] || "help").toLowerCase();
+  if (cmd === "jump") {
+    jumpFromPlane(p);
+  } else if (cmd === "chute" || cmd === "parachute") {
+    deployParachute(p);
+  } else if (cmd === "help") {
+    msg(p, "/br start | solo | duo | squad | status | drop | jump | chute | features");
+    msg(p, "시작은 방장만 가능. 경기 중 자기장 밖에서는 피해를 받습니다.");
+  } else if (cmd === "start") {
+    if (!p.isGameOwner()) { msg(p, "방장만 경기를 시작할 수 있습니다."); return; }
+    startMatch(p);
+  } else if (cmd === "solo") chooseMode("SOLO", p);
+  else if (cmd === "duo") chooseMode("DUO", p);
+  else if (cmd === "squad") chooseMode("SQUAD", p);
+  else if (cmd === "status") {
+    msg(p, "상태 " + BR.state + " | 모드 " + BR.mode + " | 생존 " + aliveCount() + " | 자기장 " + Math.floor(BR.radius));
+  } else if (cmd === "drop") {
+    if (BR.state !== "MATCH") { msg(p, "경기 중에만 보급품을 호출할 수 있습니다."); return; }
+    if (!p.isGameOwner()) { msg(p, "방장만 보급품을 호출할 수 있습니다."); return; }
+    spawnSupply();
+  } else if (cmd === "features") {
+    msg(p, "기능 카탈로그 " + FEATURE_CATALOG_100.length + "개. 실제 적용 범위는 파일 상단의 API 제한 설명을 확인하세요.");
+  } else msg(p, "알 수 없는 명령입니다. /br help");
+}
+
+
+/* ================= BATTLE ROYALE INTEGRATION ================= */
+try { api.room.setMaxPlayers(64) } catch (e) {}
+try { api.ui.setKillfeedEnabled(true); api.ui.setHitmarkerEnabled(true) } catch (e) {}
+try { api.setDayNightCycleEnabled(false); api.freezeTimeOfDay("day"); api.setWeather("clear") } catch (e) {}
+try { api.setTeleportEnabled("spawn", true); api.setTeleportEnabled("home", true); api.setTeleportEnabled("player", true) } catch (e) {}
+try { api.createTeam("br_squad_template", { color:"#39a7ff", displayName:"BR Squad", friendlyFire:false, colorNametags:true }) } catch (e) {}
+
+api.on("join", function(p) {
+  if (BR.state === "MATCH" || BR.state === "COUNTDOWN" || BR.state === "END") {
+    p.setSpectator(true);
+    p.sendTitle("경기 진행 중", "다음 라운드까지 관전할 수 있습니다.", 0xffcc33);
+    return;
+  }
+  setLobbyPlayer(p);
+  p.sendTitle("BATTLE ROYALE 999", "모드: /br solo | duo | squad", 0x44dd77);
+  updateBoard();
+});
+api.on("leave", function(p) {
+  BR.alive.delete(p.id);
+  delete BR.teams[p.id];
+  if (BR.state === "MATCH") evaluateWinner();
+  updateBoard();
+});
+api.on("chat", function(p, message, cancel) {
+  if (typeof message === "string" && message.toLowerCase().startsWith("/br")) {
+    cancel();
+    handleCommand(p, message);
+  }
+});
+api.on("playerDeath", function(p) {
+  if (BR.state === "MATCH") eliminate(p, null);
+});
+api.on("playerRespawn", function(p) {
+  if (BR.state === "MATCH" || BR.state === "END") {
+    p.setSpectator(true);
+    p.setActionBar("탈락 | 다음 라운드 대기");
+  } else setLobbyPlayer(p);
+});
+api.on("playerAttack", function(attacker, target, damage, cancel) {
+  if (!isActive(attacker) || !isActive(target)) { cancel(); return; }
+  if (areAllies(attacker, target)) cancel();
+});
+api.on("playerDamage", function(p, amount, cancel) {
+  if (BR.state !== "MATCH" || !BR.alive.has(p.id)) cancel();
+});
+api.on("playerMove", function(p, from, to) {
+  if (BR.state !== "MATCH" || !BR.alive.has(p.id)) return;
+  if (to.x < BR.min || to.x > BR.max || to.z < BR.min || to.z > BR.max) {
+    p.setPosition(Math.max(BR.min, Math.min(BR.max, to.x)), to.y,
+      Math.max(BR.min, Math.min(BR.max, to.z)));
+  }
+});
+api.on("placeBlock", function(p, coords, blockId, cancel) {
+  if (BR.state === "MATCH") cancel();
+});
+api.on("breakBlock", function(p, coords, cancel) {
+  if (BR.state === "MATCH") cancel();
+});
+api.on("buttonClick", function(p, buttonId) {
+  if (buttonId === "br_status") handleCommand(p, "/br status");
+  if (buttonId === "br_help") handleCommand(p, "/br help");
+});
+api.on("tick", function() {
+  BR.tick++;
+  processLootQueue();
+  if (BR.state === "MATCH") tickPlaneAndParachutes();
+  if (BR.state === "MATCH" && BR.tick % 20 === 0) zoneTick();
+  if (BR.state === "MATCH" && BR.tick % 120 === 0) {
+    api.createText3D({ text:"SAFE ZONE " + Math.floor(BR.radius),
+      position:{x:0,y:42,z:0}, color:"#48eaff", fontSize:2, billboard:true, lifetimeMs:1800 });
+  }
+});
+for (const [, p] of api.players) {
+  try {
+    if (BR.state === "LOBBY") setLobbyPlayer(p);
+    p.sendTitle("BATTLE ROYALE 999", "맵 준비 후 /br start", 0x44dd77);
+  } catch (e) {}
+}
+api.log("[BR-BETA-999] 통합 스크립트 로드 완료. /br help");
