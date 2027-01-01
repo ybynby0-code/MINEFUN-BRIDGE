@@ -94,6 +94,27 @@ try{p.ui.setBar({id:"tf_hp",value:1,text:"FRONTLINE · "+tfTeam(p)+" · "+tfClas
 function tfMove(p,x,y,z){try{p.setPosition(x,
 y,z);
 }catch(e){}}
+const TF2_ITEM_LOADOUT={
+scout:{primary:[1146,"Scattergun"],secondary:[1142,"Pistol"],melee:[850,"Bat"]},
+soldier:{primary:[1141,"Rocket Launcher"],secondary:[1142,"Shotgun"],melee:[849,"Shovel"]},
+pyro:{primary:[1144,"Flame Thrower"],secondary:[1146,"Shotgun"],melee:[847,"Fire Axe"]},
+demoman:{primary:[1141,"Grenade Launcher"],secondary:[1146,"Stickybomb Launcher"],melee:[850,"Bottle"]},
+heavy:{primary:[1148,"Minigun"],secondary:[1142,"Shotgun"],melee:[627,"Fists"]},
+engineer:{primary:[1146,"Shotgun"],secondary:[1142,"Pistol"],melee:[847,"Wrench"]},
+medic:{primary:[1147,"Syringe Gun"],secondary:[1142,"Medi Gun"],melee:[850,"Ubersaw"]},
+sniper:{primary:[1143,"Sniper Rifle"],secondary:[1147,"SMG"],melee:[850,"Kukri"]},
+spy:{primary:[1154,"Revolver"],secondary:[1169,"Enforcer"],melee:[850,"Knife"]}
+};
+function tfGiveLoadout(p){
+const c=tfClass(p),set=TF2_ITEM_LOADOUT[c]||TF2_ITEM_LOADOUT.soldier;
+try{p.clearInventory();}catch(e){}
+for(const slot of ["primary","secondary","melee"]){
+const item=set[slot];
+try{p.giveItem(item[0],1,{name:item[1],description:"TF2 "+c.toUpperCase()+" "+slot.toUpperCase()+" weapon"});}
+catch(e){try{p.giveItem(item[0],1);}catch(e2){}}
+}
+try{p.setActionBar("LOADOUT: "+set.primary[1]+" / "+set.secondary[1]+" / "+set.melee[1],2500);}catch(e){}
+}
 function tfSpawn(p){
 const t=tfTeam(p)||"RED",s=TF_CLASSES[tfClass(p)];
 try{p.setHealth(s.hp);
@@ -103,6 +124,7 @@ p.setGravity(20);
 p.setCanBreak(false);
 p.setCanPlace(false);
 p.setKeepInventory(true);
+tfGiveLoadout(p);
 p.clearStatusEffects();
 p.setSpectator(false);
 p.setGameMode("survival");
