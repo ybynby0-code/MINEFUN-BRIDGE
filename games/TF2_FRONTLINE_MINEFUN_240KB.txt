@@ -425,6 +425,7 @@ return false;
 function tfButton(p,id){
 if(id==="tf_primary")tfFire(p,false);
 else if(id==="tf_secondary")tfFire(p,true);
+else if(id==="tf_melee")tf2WeaponFire(p,"melee");
 else if(id==="tf_ability")tfAbility(p);
 else if(id==="tf_reload")tfMsg(p,
 "탄약은 자동 재충전 방식입니다.");
@@ -5069,29 +5070,18 @@ const TF2_DB={"version":"2.1","compatibility":"MineFun runtime; server-side appr
 "Attack / Defend",360]]};
 TF.weaponId=TF.weaponId||{};
 TF.mapIndex=TF.mapIndex||0;
-function tf2WeaponList(c){return TF2_DB.weapons.filter(w=>w.class===c);
-}
-function tf2SelectWeapon(p,id){const c=tfClass(p),w=tf2WeaponList(c).find(x=>x.id===id||x.name.toLowerCase()===String(id).toLowerCase());
-if(!w){tfMsg(p,"무기 ID/이름 확인: "+tf2WeaponList(c).slice(0,
-5).map(x=>x.name).join(", "));
-return false;
-}TF.weaponId[p.id]=w.id;
-tfMsg(p,"장착 "+w.name+" · 피해 "+w.damage+" · 발사 "+w.fireMs+"ms");
-return true;
-}
-function tf2CurrentWeapon(p){const c=tfClass(p),id=TF.weaponId[p.id];
-return TF2_DB.weapons.find(w=>w.id===id&&w.class===c)||tf2WeaponList(c)[0];
-}
-function tf2WeaponInfo(p){tfMsg(p,tf2WeaponList(tfClass(p)).map(w=>w.id+" "+w.name+" ["+w.damage+" dmg / "+w.fireMs+"ms]").join(" | ").slice(0,
-900));
-}
+function tf2WeaponList(c){return TF2_DB.weapons.filter(w=>w.class===c);}
+function tf2Loadout(c){const list=tf2WeaponList(c),out={primary:null,secondary:null,melee:null};for(const w of list){if(out[w.slot]===null)out[w.slot]=w;}for(const slot of ["primary","secondary","melee"])if(!out[slot])out[slot]=list[0];return out;}
+function tf2CurrentWeapon(p,slot){slot=slot||"primary";const c=tfClass(p),load=tf2Loadout(c),ids=TF.weaponId[p.id]||(TF.weaponId[p.id]={});const id=ids[slot];return TF2_DB.weapons.find(w=>w.id===id&&w.class===c&&w.slot===slot)||load[slot];}
+function tf2SelectWeapon(p,id,slot){const c=tfClass(p),list=tf2WeaponList(c),w=list.find(x=>(x.id===id||x.name.toLowerCase()===String(id).toLowerCase())&&(!slot||x.slot===slot));if(!w){tfMsg(p,"해당 병과 무기/슬롯을 찾지 못함. !weapons 로 목록 확인");return false;}const load=TF.weaponId[p.id]||(TF.weaponId[p.id]={});load[w.slot]=w.id;tfMsg(p,w.slot.toUpperCase()+" 장착: "+w.name+" · "+w.damage+" dmg");return true;}
+function tf2WeaponInfo(p){tf2Loadout(tfClass(p));tfMsg(p,["primary","secondary","melee"].map(slot=>slot.toUpperCase()+": "+tf2CurrentWeapon(p,slot).name).join(" | "));tfMsg(p,"변경: !weapon <이름> 또는 !weapon primary|secondary|melee <이름>");}
 function tf2MapInfo(p){const m=TF2_DB.maps[TF.mapIndex%TF2_DB.maps.length];
 tfMsg(p,m.name+" · "+m.theme+" · cover "+m.cover.length);
 }
 function tf2Falloff(w,d){return Math.max(.35,1-Math.max(0,Math.min(1,
 d/w.range))*(w.falloff==="linear"?.65:.48));
 }
-function tf2WeaponFire(p){const w=tf2CurrentWeapon(p),hit=tfNearest(p,w.range,true);
+function tf2WeaponFire(p,slot){slot=slot||"primary";const w=tf2CurrentWeapon(p,slot),hit=tfNearest(p,w.range,true);
 if(!tfCooldown(p,
 "weapon_"+w.id,w.fireMs))return;
 if(!hit){try{p.setActionBar(w.name+" · NO TARGET",500);
@@ -5102,8 +5092,7 @@ tfDamage(p,
 hit.p,Math.round(damage),w.name);
 }
 function tf2Command(p,m){const a=String(m||"").trim().split(/\\s+/),cmd=(a[0]||"").toLowerCase();
-if(cmd==="!weapon"||cmd==="!무기"){if(a[1])tf2SelectWeapon(p,
-a.slice(1).join(" "));
+if(cmd==="!weapon"||cmd==="!무기"){if(a[1]){const slot=["primary","secondary","melee"].includes(a[1].toLowerCase())?a[1].toLowerCase():null;tf2SelectWeapon(p,slot?a.slice(2).join(" "):a.slice(1).join(" "),slot);}
 else tf2WeaponInfo(p);
 return true;
 }if(cmd==="!weapons"){tf2WeaponInfo(p);
@@ -5241,6 +5230,6 @@ const TF2_RULESET=[{"id":"R0001","system":"weapon",
 "description":"Authoritative gameplay rule 99: update tick scheduling, event ordering and state reconciliation. Resolve using server state; reject stale cooldowns, invalid life states, friendly fire and out-of-bounds actions."},{"id":"R0100","system":"movement","priority":1,
 "enabled":true,"description":"Authoritative gameplay rule 100: update acceleration, friction, air control and grounded state. Resolve using server state; reject stale cooldowns, invalid life states, friendly fire and out-of-bounds actions."}];
 // Expansion activation: weapon buttons now resolve the selected class loadout.
-function tfFire(p,alt){tf2WeaponFire(p);
+function tfFire(p,alt){tf2WeaponFire(p,alt?"secondary":"primary");
 }
 api.on("chat",tf2Command);
