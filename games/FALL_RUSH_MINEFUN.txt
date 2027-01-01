@@ -548,3 +548,40 @@ FRX.describeRoute=function(){
 };
 FRX.catalogCount=FRX_COURSE_CATALOG.length;
 FRX.selectRoute(0);
+
+/* Activate the catalog in the actual round lifecycle and hazard controller. */
+const FRX_baseBeginRound=beginRound;
+beginRound=function(index){
+  FRX_baseBeginRound(index);
+  FRX.selectRoute(index%3);
+  frxApplyRoundRules();
+  frxSay("코스 세트 "+(index+1)+" · 장애물 모듈 "+FRX.activeModules.length+"개 활성");
+};
+const FRX_baseEndRound=endRound;
+endRound=function(){
+  const wasFinal=round===2;
+  FRX_baseEndRound();
+  if(wasFinal&&phase==="finished"){
+    let champ=null;
+    for(const [,p] of api.players)if(roundQualified[p.id]&&p.isAlive())champ=p;
+    if(champ)frxWinner(champ);
+  }
+};
+frxHazardPulse=function(){
+  if(phase!=="race"||frxNow()-FRX.lastHazard<6500)return;
+  FRX.lastHazard=frxNow();
+  const mod=FRX.getModule(FRX.hazardIndex++);
+  const live=alivePlayers().filter(p=>!roundQualified[p.id]);
+  if(!live.length||!mod)return;
+  const p=live[frxRand(live.length)];
+  const direction=(mod.rotation%360)*Math.PI/180;
+  const strength=frxClamp(mod.f*0.22,0.2,1.2);
+  try{
+    if(mod.t==="GAP"||mod.t==="DROP"||mod.t==="WAVE")p.applyImpulse(Math.cos(direction)*strength,0.35,Math.sin(direction)*strength);
+    else if(mod.t==="FAN"||mod.t==="SWEEPER"||mod.t==="HAMMER")p.applyImpulse(Math.cos(direction)*strength,0.15,Math.sin(direction)*strength);
+    else if(mod.t==="PULSE"||mod.t==="RING")p.applyStatusEffect(api.StatusEffect.SLOWNESS,900+mod.warning*180,1);
+    else if(mod.t==="RAMP"||mod.t==="JUMP")p.applyStatusEffect(api.StatusEffect.SPEED,900+mod.warning*180,1);
+    p.setActionBar(mod.n+" · "+mod.w+"x"+mod.l+" · "+mod.r+" PTS",1300);
+    api.createText3D({text:mod.n,position:{x:p.position.x,y:p.position.y+2.6,z:p.position.z},color:"#FFD34E",fontSize:1.1,billboard:true,lifetimeMs:900});
+  }catch(e){}
+};
