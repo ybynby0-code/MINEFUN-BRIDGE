@@ -1,0 +1,1000 @@
+/*
+ASHFALL: FRONTIER — Minefun Custom Mode
+Version: 1.0.0 | Single-file server script | Mobile + Desktop
+Genre: persistent-feeling PvPvE extraction survival / open-world progression
+
+IMPORTANT IMPLEMENTATION NOTES
+- This is an original survival/extraction game inspired by the broad systems of premium PC survival games.
+- It does not copy proprietary maps, names, assets, missions, or source code from a Steam title.
+- It intentionally contains NO map/structure/block-placement/building code.
+- All world interaction uses the supplied Minefun Custom Mode API only.
+- API execution is synchronous. No fetch, browser APIs, Node APIs, imports, promises, or external services.
+- The API script ceiling is 256 KB. Keep this file below that limit when pasting.
+- Minefun itself controls rendering, movement, collision, inventory UI and networking. This script adds gameplay systems on top.
+- Persistent player progression is stored using api.storage; transient round state uses api.sessionStorage.
+- API-side storage is shared by the room. Player keys are namespaced by player.id.
+*/
+
+"use strict";
+
+/* ============================================================================
+   00. CONSTANTS, IDS, CONFIGURATION
+   ============================================================================ */
+
+const GAME = {
+  title: "ASHFALL: FRONTIER",
+  version: "1.0.0",
+  tickMs: 1000,
+  saveMs: 15000,
+  dayLengthMs: 720000,
+  maxLevel: 60,
+  maxParty: 4,
+  maxTrackedEnemies: 48,
+  maxQuestLog: 8,
+  maxContracts: 3,
+  maxMessagesPerPlayer: 4,
+  spawn: { x: 0, y: 22, z: 0 },
+  extractionRadius: 7,
+  interactionRadius: 5,
+  safeRadius: 16,
+  pvpEnabled: true,
+  hungerEnabled: true,
+  worldBorder: 900,
+  stormStartRadius: 850,
+  stormEndRadius: 90,
+  stormDurationMs: 900000,
+  baseHealth: 100,
+  baseStamina: 100,
+  baseMoveSpeed: 4.5,
+  baseJumpSpeed: 7,
+  baseGravity: 20,
+  baseDamage: 1,
+  maxWallet: 999999999,
+  maxInventoryWeight: 120,
+  maxStack: 999,
+  debug: false
+};
+
+const ID = {
+  DIRT: 2, LAVA: 3, STONE_PATH: 5, OAK_LADDER: 10, CAMPFIRE: 237,
+  SAND: 417, SANDSTONE: 416, COBBLESTONE: 109, STONE: 466,
+  OAK_PLANKS: 473, BIRCH_PLANKS: 470, SPRUCE_PLANKS: 476,
+  IRON_BLOCK: 479, GOLD_BLOCK: 572, DIAMOND_BLOCK: 580,
+  GLASS: 118, WATER: 106, TNT: 826,
+  WOODEN_CHEST: 573, WORKBENCH: 570,
+  BREAD: 1314, DIAMOND_SWORD: 627, IRON_SWORD: 850
+};
+
+// Item ids below are numeric Minefun ids. Custom equipment uses valid base item ids
+// and ItemStackOptions to give it a unique name, description and damage value.
+const ITEMS = {
+  scrap: 466, cloth: 470, timber: 473, stone: 109, iron: 479,
+  gold: 572, crystal: 580, food: 1314, blade: 850, sidearm: 627,
+  ammo: 826, medical: 1314, fuel: 3, token: 441
+};
+
+const COLORS = {
+  white: "#F2F5F7", muted: "#A8B2BE", gold: "#E7B85C",
+  red: "#E35D5B", green: "#62C78A", blue: "#65A9E8",
+  purple: "#A88BE8", orange: "#E99B58", cyan: "#62D5D0"
+};
+
+const CONFIG = {
+  hungerDrain: 0.22,
+  thirstDrain: 0.38,
+  staminaDrain: 0.7,
+  staminaRegen: 1.8,
+  hungerDamage: 2,
+  thirstDamage: 3,
+  starvationThreshold: 8,
+  dehydrationThreshold: 8,
+  regenThreshold: 65,
+  bleedChance: 0.04,
+  infectionChance: 0.025,
+  radiationDamage: 1.5,
+  stormDamage: 4,
+  enemyScanRadius: 26,
+  enemySpawnRadius: 22,
+  enemyMinDistance: 11,
+  maxEnemyPerPlayer: 4,
+  bossHealth: 1800,
+  bossDamage: 18,
+  bossReward: 450,
+  extractionHoldMs: 12000,
+  reviveWindowMs: 45000,
+  reviveHealth: 35,
+  pvpDamageScale: 0.85,
+  headshotScale: 1.65,
+  criticalChance: 0.08,
+  criticalScale: 1.8,
+  armorScale: 0.012,
+  durabilityLoss: 1,
+  dailyReward: 120,
+  dailyStreakBonus: 20,
+  missionReward: 90,
+  contractReward: 160,
+  factionReward: 75,
+  lootRefreshMs: 180000,
+  eventIntervalMs: 240000,
+  bossIntervalMs: 600000,
+  patrolIntervalMs: 45000,
+  autosaveMs: 15000,
+  leaderboardRefreshMs: 12000,
+  safeZoneRadius: 18,
+  safeZonePvp: false,
+  safeZoneEnemy: false
+};
+
+/* ============================================================================
+   01. RUNTIME STATE
+   ============================================================================ */
+
+const S = {
+  startedAt: Date.now(),
+  now: Date.now(),
+  day: 1,
+  phase: "calm",
+  storm: { active: false, started: 0, radius: GAME.stormStartRadius },
+  players: {},
+  enemies: {},
+  enemyMeta: {},
+  parties: {},
+  invites: {},
+  quests: {},
+  contracts: {},
+  extraction: {},
+  cooldowns: {},
+  zonePresence: {},
+  event: { id: null, endsAt: 0, nextAt: 0 },
+  boss: { id: null, mobId: null, nextAt: 0, health: 0 },
+  npc: {},
+  dialog: {},
+  loot: {},
+  lastSave: 0,
+  lastLeaderboard: 0,
+  lastPatrol: 0,
+  lastEvent: 0,
+  lastBoss: 0,
+  lastWorldPulse: 0,
+  initialized: false,
+  maintenance: false
+};
+
+const BOARD = {
+  level: api.leaderboard.board("ashfall_level"),
+  kills: api.leaderboard.board("ashfall_kills"),
+  extractions: api.leaderboard.board("ashfall_extractions"),
+  contracts: api.leaderboard.board("ashfall_contracts"),
+  boss: api.leaderboard.board("ashfall_bosses"),
+  survival: api.leaderboard.board("ashfall_survival")
+};
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, Number(v) || 0));
+const rnd = (a, b) => Math.floor(Math.random() * (b - a + 1)) + a;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const dist2 = (a, b) => {
+  const dx = a.x - b.x, dz = a.z - b.z;
+  return dx * dx + dz * dz;
+};
+const dist3 = (a, b) => {
+  const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+};
+const posOf = p => ({ x: p.position.x, y: p.position.y, z: p.position.z });
+const keyOf = (p, suffix) => "ashfall:" + p.id + ":" + suffix;
+const alive = p => !!p && api.players.has(p.id) && p.isAlive();
+const safeCall = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
+const log = (...args) => { if (GAME.debug) api.log("[ASHFALL]", ...args); };
+const msg = (p, text, color) => {
+  if (!p || !api.players.has(p.id)) return;
+  p.sendMessage(color === "red" ? 1 : color === "green" ? 3 : 2, String(text).slice(0, 300), color || COLORS.white);
+};
+const title = (p, main, sub, color) => {
+  if (p && api.players.has(p.id)) p.sendTitle(String(main).slice(0, 75), String(sub || "").slice(0, 150), color || 0xE7B85C);
+};
+const popup = (p, text, amount, color) => {
+  if (p && api.players.has(p.id)) p.showPopup({ text: String(text).slice(0, 16), amount: amount || 0, color: color || COLORS.gold });
+};
+const action = (p, text, pinned) => {
+  if (p && api.players.has(p.id)) p.setActionBar(String(text).slice(0, 100), undefined, pinned ? { pinned: true } : undefined);
+};
+const sound = (p, id, volume) => {
+  if (p && api.players.has(p.id)) safeCall(() => p.playSound(id, volume || 0.5), null);
+};
+const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+const clone = x => JSON.parse(JSON.stringify(x));
+const now = () => Date.now();
+
+/* ============================================================================
+   02. CONTENT DATABASES — generated below as static, readable data tables
+   ============================================================================ */
+
+
+const FACTIONS = [{"id":"WARDENS","lore":"A disciplined relief force that protects the southern crossings.","color":"blue","doctrine":"Hold the line; recover medicine; escort civilians."},{"id":"FREE COMPANY","lore":"Independent contractors who trade risk for credits.","color":"orange","doctrine":"Secure caches; eliminate threats; extract valuable cargo."},{"id":"DUST RUNNERS","lore":"Scavengers who know every dry riverbed and abandoned road.","color":"gold","doctrine":"Recover salvage; map routes; locate hidden supply drops."},{"id":"VEIL","lore":"A clandestine network studying the Ashfall phenomenon.","color":"purple","doctrine":"Collect samples; disable anomalies; contain infected sites."}];
+const REGIONS = [{"name":"LOWLANDS","desc":"Open scrubland, ruined roads and scattered homesteads.","x":0,"z":0,"radius":180,"biome":"low"},{"name":"IRON QUARTER","desc":"A dense industrial belt with machinery and patrol routes.","x":210,"z":30,"radius":370,"biome":"industrial"},{"name":"GLASS MARSH","desc":"A flooded basin with unstable ground and strange signals.","x":-230,"z":160,"radius":390,"biome":"wetland"},{"name":"RED RIDGE","desc":"A high, exposed ridge with valuable mineral deposits.","x":80,"z":-260,"radius":420,"biome":"highland"},{"name":"OLD CITY","desc":"Collapsed avenues, underground passages and hostile patrols.","x":-360,"z":-210,"radius":520,"biome":"urban"},{"name":"BLACK VEIL","desc":"A contaminated exclusion zone with rare resources.","x":460,"z":330,"radius":760,"biome":"hazard"},{"name":"NORTH FIELDS","desc":"Cold farmland and abandoned relay stations.","x":-80,"z":480,"radius":640,"biome":"rural"},{"name":"ASH COAST","desc":"A shoreline of wreckage, caves and exposed supply routes.","x":620,"z":-160,"radius":720,"biome":"coast"}];
+const LOOT = [{"id":"loot_001","name":"Ragged Bandage","category":"medical","rarity":"common","weight":2,"value":18,"desc":"A rough field dressing. Stops light bleeding."},{"id":"loot_002","name":"Sterile Wrap","category":"medical","rarity":"common","weight":3,"value":42,"desc":"A clean dressing for deep wounds."},{"id":"loot_003","name":"Trauma Kit","category":"medical","rarity":"common","weight":5,"value":115,"desc":"A full emergency kit for critical injuries."},{"id":"loot_004","name":"Purification Tablet","category":"water","rarity":"common","weight":1,"value":24,"desc":"Treats contaminated water."},{"id":"loot_005","name":"Sealed Water","category":"water","rarity":"common","weight":1,"value":16,"desc":"A sealed bottle. Restores hydration."},{"id":"loot_006","name":"Canned Beans","category":"food","rarity":"common","weight":2,"value":22,"desc":"A preserved meal with a long shelf life."},{"id":"loot_007","name":"Field Ration","category":"food","rarity":"common","weight":2,"value":48,"desc":"Dense calories for long expeditions."},{"id":"loot_008","name":"Energy Gel","category":"food","rarity":"common","weight":1,"value":34,"desc":"A quick stamina recovery."},{"id":"loot_009","name":"Copper Wire","category":"material","rarity":"common","weight":1,"value":14,"desc":"Common electrical salvage."},{"id":"loot_010","name":"Circuit Board","category":"material","rarity":"common","weight":1,"value":48,"desc":"A reusable electronic component."},{"id":"loot_011","name":"Optical Lens","category":"material","rarity":"common","weight":1,"value":76,"desc":"A precision lens from a damaged scope."},{"id":"loot_012","name":"Reinforced Plate","category":"material","rarity":"common","weight":3,"value":55,"desc":"A cut plate suitable for armor repairs."},{"id":"loot_013","name":"Polymer Sheet","category":"material","rarity":"common","weight":2,"value":39,"desc":"A flexible industrial polymer."},{"id":"loot_014","name":"Fuel Canister","category":"fuel","rarity":"common","weight":4,"value":61,"desc":"A sealed canister of refined fuel."},{"id":"loot_015","name":"Signal Battery","category":"material","rarity":"common","weight":1,"value":43,"desc":"A compact battery for field devices."},{"id":"loot_016","name":"Encrypted Drive","category":"intel","rarity":"common","weight":1,"value":130,"desc":"A recovered data module."},{"id":"loot_017","name":"Research Sample","category":"intel","rarity":"common","weight":1,"value":145,"desc":"A sealed sample from a restricted site."},{"id":"loot_018","name":"Old Coin Roll","category":"trade","rarity":"common","weight":1,"value":27,"desc":"A bundle of pre-collapse currency."},{"id":"loot_019","name":"Rare Gemstone","category":"trade","rarity":"common","weight":1,"value":240,"desc":"A rare mineral prized by collectors."},{"id":"loot_020","name":"Military Dog Tag","category":"intel","rarity":"common","weight":1,"value":90,"desc":"A name and serial from a lost patrol."},{"id":"loot_021","name":"Ragged Bandage · Grade 2","category":"medical","rarity":"uncommon","weight":3,"value":30,"desc":"A rough field dressing. Stops light bleeding. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_022","name":"Sterile Wrap · Grade 2","category":"medical","rarity":"uncommon","weight":4,"value":72,"desc":"A clean dressing for deep wounds. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_023","name":"Trauma Kit · Grade 2","category":"medical","rarity":"uncommon","weight":6,"value":197,"desc":"A full emergency kit for critical injuries. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_024","name":"Purification Tablet · Grade 2","category":"water","rarity":"uncommon","weight":2,"value":41,"desc":"Treats contaminated water. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_025","name":"Sealed Water · Grade 2","category":"water","rarity":"uncommon","weight":2,"value":27,"desc":"A sealed bottle. Restores hydration. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_026","name":"Canned Beans · Grade 2","category":"food","rarity":"uncommon","weight":3,"value":37,"desc":"A preserved meal with a long shelf life. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_027","name":"Field Ration · Grade 2","category":"food","rarity":"uncommon","weight":3,"value":82,"desc":"Dense calories for long expeditions. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_028","name":"Energy Gel · Grade 2","category":"food","rarity":"uncommon","weight":2,"value":58,"desc":"A quick stamina recovery. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_029","name":"Copper Wire · Grade 2","category":"material","rarity":"uncommon","weight":2,"value":24,"desc":"Common electrical salvage. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_030","name":"Circuit Board · Grade 2","category":"material","rarity":"uncommon","weight":2,"value":82,"desc":"A reusable electronic component. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_031","name":"Optical Lens · Grade 2","category":"material","rarity":"uncommon","weight":2,"value":130,"desc":"A precision lens from a damaged scope. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_032","name":"Reinforced Plate · Grade 2","category":"material","rarity":"uncommon","weight":4,"value":94,"desc":"A cut plate suitable for armor repairs. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_033","name":"Polymer Sheet · Grade 2","category":"material","rarity":"uncommon","weight":3,"value":67,"desc":"A flexible industrial polymer. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_034","name":"Fuel Canister · Grade 2","category":"fuel","rarity":"uncommon","weight":5,"value":104,"desc":"A sealed canister of refined fuel. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_035","name":"Signal Battery · Grade 2","category":"material","rarity":"uncommon","weight":2,"value":73,"desc":"A compact battery for field devices. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_036","name":"Encrypted Drive · Grade 2","category":"intel","rarity":"uncommon","weight":2,"value":223,"desc":"A recovered data module. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_037","name":"Research Sample · Grade 2","category":"intel","rarity":"uncommon","weight":2,"value":249,"desc":"A sealed sample from a restricted site. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_038","name":"Old Coin Roll · Grade 2","category":"trade","rarity":"uncommon","weight":2,"value":46,"desc":"A bundle of pre-collapse currency. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_039","name":"Rare Gemstone · Grade 2","category":"trade","rarity":"uncommon","weight":2,"value":412,"desc":"A rare mineral prized by collectors. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_040","name":"Military Dog Tag · Grade 2","category":"intel","rarity":"uncommon","weight":2,"value":154,"desc":"A name and serial from a lost patrol. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_041","name":"Ragged Bandage · Grade 3","category":"medical","rarity":"rare","weight":4,"value":43,"desc":"A rough field dressing. Stops light bleeding. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_042","name":"Sterile Wrap · Grade 3","category":"medical","rarity":"rare","weight":5,"value":102,"desc":"A clean dressing for deep wounds. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_043","name":"Trauma Kit · Grade 3","category":"medical","rarity":"rare","weight":7,"value":280,"desc":"A full emergency kit for critical injuries. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_044","name":"Purification Tablet · Grade 3","category":"water","rarity":"rare","weight":3,"value":58,"desc":"Treats contaminated water. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_045","name":"Sealed Water · Grade 3","category":"water","rarity":"rare","weight":3,"value":39,"desc":"A sealed bottle. Restores hydration. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_046","name":"Canned Beans · Grade 3","category":"food","rarity":"rare","weight":4,"value":53,"desc":"A preserved meal with a long shelf life. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_047","name":"Field Ration · Grade 3","category":"food","rarity":"rare","weight":4,"value":117,"desc":"Dense calories for long expeditions. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_048","name":"Energy Gel · Grade 3","category":"food","rarity":"rare","weight":3,"value":82,"desc":"A quick stamina recovery. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_049","name":"Copper Wire · Grade 3","category":"material","rarity":"rare","weight":3,"value":34,"desc":"Common electrical salvage. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_050","name":"Circuit Board · Grade 3","category":"material","rarity":"rare","weight":3,"value":117,"desc":"A reusable electronic component. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_051","name":"Optical Lens · Grade 3","category":"material","rarity":"rare","weight":3,"value":185,"desc":"A precision lens from a damaged scope. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_052","name":"Reinforced Plate · Grade 3","category":"material","rarity":"rare","weight":5,"value":134,"desc":"A cut plate suitable for armor repairs. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_053","name":"Polymer Sheet · Grade 3","category":"material","rarity":"rare","weight":4,"value":95,"desc":"A flexible industrial polymer. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_054","name":"Fuel Canister · Grade 3","category":"fuel","rarity":"rare","weight":6,"value":148,"desc":"A sealed canister of refined fuel. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_055","name":"Signal Battery · Grade 3","category":"material","rarity":"rare","weight":3,"value":104,"desc":"A compact battery for field devices. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_056","name":"Encrypted Drive · Grade 3","category":"intel","rarity":"rare","weight":3,"value":317,"desc":"A recovered data module. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_057","name":"Research Sample · Grade 3","category":"intel","rarity":"rare","weight":3,"value":353,"desc":"A sealed sample from a restricted site. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_058","name":"Old Coin Roll · Grade 3","category":"trade","rarity":"rare","weight":3,"value":65,"desc":"A bundle of pre-collapse currency. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_059","name":"Rare Gemstone · Grade 3","category":"trade","rarity":"rare","weight":3,"value":585,"desc":"A rare mineral prized by collectors. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_060","name":"Military Dog Tag · Grade 3","category":"intel","rarity":"rare","weight":3,"value":219,"desc":"A name and serial from a lost patrol. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_061","name":"Ragged Bandage · Grade 4","category":"medical","rarity":"epic","weight":5,"value":56,"desc":"A rough field dressing. Stops light bleeding. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_062","name":"Sterile Wrap · Grade 4","category":"medical","rarity":"epic","weight":6,"value":132,"desc":"A clean dressing for deep wounds. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_063","name":"Trauma Kit · Grade 4","category":"medical","rarity":"epic","weight":8,"value":363,"desc":"A full emergency kit for critical injuries. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_064","name":"Purification Tablet · Grade 4","category":"water","rarity":"epic","weight":4,"value":75,"desc":"Treats contaminated water. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_065","name":"Sealed Water · Grade 4","category":"water","rarity":"epic","weight":4,"value":50,"desc":"A sealed bottle. Restores hydration. Higher-grade salvage recovered from secured OLD CITY caches."},{"id":"loot_066","name":"Canned Beans · Grade 4","category":"food","rarity":"epic","weight":5,"value":69,"desc":"A preserved meal with a long shelf life. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_067","name":"Field Ration · Grade 4","category":"food","rarity":"epic","weight":5,"value":151,"desc":"Dense calories for long expeditions. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_068","name":"Energy Gel · Grade 4","category":"food","rarity":"epic","weight":4,"value":107,"desc":"A quick stamina recovery. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_069","name":"Copper Wire · Grade 4","category":"material","rarity":"epic","weight":4,"value":44,"desc":"Common electrical salvage. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_070","name":"Circuit Board · Grade 4","category":"material","rarity":"epic","weight":4,"value":151,"desc":"A reusable electronic component. Higher-grade salvage recovered from secured BLACK VEIL caches."},{"id":"loot_071","name":"Optical Lens · Grade 4","category":"material","rarity":"epic","weight":4,"value":240,"desc":"A precision lens from a damaged scope. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_072","name":"Reinforced Plate · Grade 4","category":"material","rarity":"epic","weight":6,"value":173,"desc":"A cut plate suitable for armor repairs. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_073","name":"Polymer Sheet · Grade 4","category":"material","rarity":"epic","weight":5,"value":123,"desc":"A flexible industrial polymer. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_074","name":"Fuel Canister · Grade 4","category":"fuel","rarity":"epic","weight":7,"value":192,"desc":"A sealed canister of refined fuel. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_075","name":"Signal Battery · Grade 4","category":"material","rarity":"epic","weight":4,"value":135,"desc":"A compact battery for field devices. Higher-grade salvage recovered from secured NORTH FIELDS caches."},{"id":"loot_076","name":"Encrypted Drive · Grade 4","category":"intel","rarity":"epic","weight":4,"value":410,"desc":"A recovered data module. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_077","name":"Research Sample · Grade 4","category":"intel","rarity":"epic","weight":4,"value":458,"desc":"A sealed sample from a restricted site. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_078","name":"Old Coin Roll · Grade 4","category":"trade","rarity":"epic","weight":4,"value":85,"desc":"A bundle of pre-collapse currency. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_079","name":"Rare Gemstone · Grade 4","category":"trade","rarity":"epic","weight":4,"value":758,"desc":"A rare mineral prized by collectors. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_080","name":"Military Dog Tag · Grade 4","category":"intel","rarity":"epic","weight":4,"value":284,"desc":"A name and serial from a lost patrol. Higher-grade salvage recovered from secured ASH COAST caches."},{"id":"loot_081","name":"Ragged Bandage · Grade 5","category":"medical","rarity":"legendary","weight":6,"value":69,"desc":"A rough field dressing. Stops light bleeding. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_082","name":"Sterile Wrap · Grade 5","category":"medical","rarity":"legendary","weight":7,"value":162,"desc":"A clean dressing for deep wounds. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_083","name":"Trauma Kit · Grade 5","category":"medical","rarity":"legendary","weight":9,"value":446,"desc":"A full emergency kit for critical injuries. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_084","name":"Purification Tablet · Grade 5","category":"water","rarity":"legendary","weight":5,"value":93,"desc":"Treats contaminated water. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_085","name":"Sealed Water · Grade 5","category":"water","rarity":"legendary","weight":5,"value":62,"desc":"A sealed bottle. Restores hydration. Higher-grade salvage recovered from secured LOWLANDS caches."},{"id":"loot_086","name":"Canned Beans · Grade 5","category":"food","rarity":"legendary","weight":6,"value":85,"desc":"A preserved meal with a long shelf life. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_087","name":"Field Ration · Grade 5","category":"food","rarity":"legendary","weight":6,"value":186,"desc":"Dense calories for long expeditions. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_088","name":"Energy Gel · Grade 5","category":"food","rarity":"legendary","weight":5,"value":131,"desc":"A quick stamina recovery. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_089","name":"Copper Wire · Grade 5","category":"material","rarity":"legendary","weight":5,"value":54,"desc":"Common electrical salvage. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_090","name":"Circuit Board · Grade 5","category":"material","rarity":"legendary","weight":5,"value":186,"desc":"A reusable electronic component. Higher-grade salvage recovered from secured IRON QUARTER caches."},{"id":"loot_091","name":"Optical Lens · Grade 5","category":"material","rarity":"legendary","weight":5,"value":294,"desc":"A precision lens from a damaged scope. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_092","name":"Reinforced Plate · Grade 5","category":"material","rarity":"legendary","weight":7,"value":213,"desc":"A cut plate suitable for armor repairs. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_093","name":"Polymer Sheet · Grade 5","category":"material","rarity":"legendary","weight":6,"value":151,"desc":"A flexible industrial polymer. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_094","name":"Fuel Canister · Grade 5","category":"fuel","rarity":"legendary","weight":8,"value":236,"desc":"A sealed canister of refined fuel. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_095","name":"Signal Battery · Grade 5","category":"material","rarity":"legendary","weight":5,"value":166,"desc":"A compact battery for field devices. Higher-grade salvage recovered from secured GLASS MARSH caches."},{"id":"loot_096","name":"Encrypted Drive · Grade 5","category":"intel","rarity":"legendary","weight":5,"value":504,"desc":"A recovered data module. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_097","name":"Research Sample · Grade 5","category":"intel","rarity":"legendary","weight":5,"value":562,"desc":"A sealed sample from a restricted site. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_098","name":"Old Coin Roll · Grade 5","category":"trade","rarity":"legendary","weight":5,"value":104,"desc":"A bundle of pre-collapse currency. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_099","name":"Rare Gemstone · Grade 5","category":"trade","rarity":"legendary","weight":5,"value":931,"desc":"A rare mineral prized by collectors. Higher-grade salvage recovered from secured RED RIDGE caches."},{"id":"loot_100","name":"Military Dog Tag · Grade 5","category":"intel","rarity":"legendary","weight":5,"value":349,"desc":"A name and serial from a lost patrol. Higher-grade salvage recovered from secured RED RIDGE caches."}];
+const WEAPONS = [{"id":"weapon_001","name":"Service Knife","class":"melee","damage":12,"cooldown":600,"weight":0.7,"level":0,"rarity":"common"},{"id":"weapon_002","name":"Pipe Wrench","class":"melee","damage":17,"cooldown":660,"weight":1.0,"level":0,"rarity":"common"},{"id":"weapon_003","name":"Field Machete","class":"melee","damage":22,"cooldown":600,"weight":1.2,"level":0,"rarity":"common"},{"id":"weapon_004","name":"Ranger Blade","class":"melee","damage":28,"cooldown":600,"weight":1.4,"level":0,"rarity":"common"},{"id":"weapon_005","name":"Compact Sidearm","class":"sidearm","damage":19,"cooldown":480,"weight":0.8,"level":0,"rarity":"common"},{"id":"weapon_006","name":"Service Pistol","class":"sidearm","damage":25,"cooldown":540,"weight":0.9,"level":0,"rarity":"common"},{"id":"weapon_007","name":"Heavy Revolver","class":"sidearm","damage":38,"cooldown":720,"weight":1.3,"level":0,"rarity":"common"},{"id":"weapon_008","name":"Scout Carbine","class":"rifle","damage":31,"cooldown":510,"weight":1.1,"level":0,"rarity":"common"},{"id":"weapon_009","name":"Patrol Rifle","class":"rifle","damage":37,"cooldown":540,"weight":1.2,"level":0,"rarity":"common"},{"id":"weapon_010","name":"Marksman Rifle","class":"rifle","damage":58,"cooldown":840,"weight":1.5,"level":0,"rarity":"common"},{"id":"weapon_011","name":"Breach Shotgun","class":"shotgun","damage":66,"cooldown":960,"weight":1.7,"level":0,"rarity":"common"},{"id":"weapon_012","name":"Suppressed Carbine","class":"rifle","damage":34,"cooldown":480,"weight":1.2,"level":0,"rarity":"common"},{"id":"weapon_013","name":"Service Knife Mk.2","class":"melee","damage":14,"cooldown":600,"weight":0.85,"level":6,"rarity":"uncommon"},{"id":"weapon_014","name":"Pipe Wrench Mk.2","class":"melee","damage":19,"cooldown":660,"weight":1.15,"level":6,"rarity":"uncommon"},{"id":"weapon_015","name":"Field Machete Mk.2","class":"melee","damage":25,"cooldown":600,"weight":1.35,"level":6,"rarity":"uncommon"},{"id":"weapon_016","name":"Ranger Blade Mk.2","class":"melee","damage":32,"cooldown":600,"weight":1.55,"level":6,"rarity":"uncommon"},{"id":"weapon_017","name":"Compact Sidearm Mk.2","class":"sidearm","damage":22,"cooldown":480,"weight":0.95,"level":6,"rarity":"uncommon"},{"id":"weapon_018","name":"Service Pistol Mk.2","class":"sidearm","damage":29,"cooldown":540,"weight":1.05,"level":6,"rarity":"uncommon"},{"id":"weapon_019","name":"Heavy Revolver Mk.2","class":"sidearm","damage":44,"cooldown":720,"weight":1.45,"level":6,"rarity":"uncommon"},{"id":"weapon_020","name":"Scout Carbine Mk.2","class":"rifle","damage":36,"cooldown":510,"weight":1.25,"level":6,"rarity":"uncommon"},{"id":"weapon_021","name":"Patrol Rifle Mk.2","class":"rifle","damage":43,"cooldown":540,"weight":1.35,"level":6,"rarity":"uncommon"},{"id":"weapon_022","name":"Marksman Rifle Mk.2","class":"rifle","damage":67,"cooldown":840,"weight":1.65,"level":6,"rarity":"uncommon"},{"id":"weapon_023","name":"Breach Shotgun Mk.2","class":"shotgun","damage":77,"cooldown":960,"weight":1.85,"level":6,"rarity":"uncommon"},{"id":"weapon_024","name":"Suppressed Carbine Mk.2","class":"rifle","damage":39,"cooldown":480,"weight":1.35,"level":6,"rarity":"uncommon"},{"id":"weapon_025","name":"Service Knife Mk.3","class":"melee","damage":16,"cooldown":600,"weight":1.0,"level":12,"rarity":"rare"},{"id":"weapon_026","name":"Pipe Wrench Mk.3","class":"melee","damage":22,"cooldown":660,"weight":1.3,"level":12,"rarity":"rare"},{"id":"weapon_027","name":"Field Machete Mk.3","class":"melee","damage":29,"cooldown":600,"weight":1.5,"level":12,"rarity":"rare"},{"id":"weapon_028","name":"Ranger Blade Mk.3","class":"melee","damage":37,"cooldown":600,"weight":1.7,"level":12,"rarity":"rare"},{"id":"weapon_029","name":"Compact Sidearm Mk.3","class":"sidearm","damage":25,"cooldown":480,"weight":1.1,"level":12,"rarity":"rare"},{"id":"weapon_030","name":"Service Pistol Mk.3","class":"sidearm","damage":33,"cooldown":540,"weight":1.2,"level":12,"rarity":"rare"},{"id":"weapon_031","name":"Heavy Revolver Mk.3","class":"sidearm","damage":50,"cooldown":720,"weight":1.6,"level":12,"rarity":"rare"},{"id":"weapon_032","name":"Scout Carbine Mk.3","class":"rifle","damage":41,"cooldown":510,"weight":1.4,"level":12,"rarity":"rare"},{"id":"weapon_033","name":"Patrol Rifle Mk.3","class":"rifle","damage":49,"cooldown":540,"weight":1.5,"level":12,"rarity":"rare"},{"id":"weapon_034","name":"Marksman Rifle Mk.3","class":"rifle","damage":77,"cooldown":840,"weight":1.8,"level":12,"rarity":"rare"},{"id":"weapon_035","name":"Breach Shotgun Mk.3","class":"shotgun","damage":88,"cooldown":960,"weight":2.0,"level":12,"rarity":"rare"},{"id":"weapon_036","name":"Suppressed Carbine Mk.3","class":"rifle","damage":45,"cooldown":480,"weight":1.5,"level":12,"rarity":"rare"},{"id":"weapon_037","name":"Service Knife Mk.4","class":"melee","damage":18,"cooldown":600,"weight":1.15,"level":18,"rarity":"epic"},{"id":"weapon_038","name":"Pipe Wrench Mk.4","class":"melee","damage":25,"cooldown":660,"weight":1.45,"level":18,"rarity":"epic"},{"id":"weapon_039","name":"Field Machete Mk.4","class":"melee","damage":33,"cooldown":600,"weight":1.65,"level":18,"rarity":"epic"},{"id":"weapon_040","name":"Ranger Blade Mk.4","class":"melee","damage":42,"cooldown":600,"weight":1.85,"level":18,"rarity":"epic"},{"id":"weapon_041","name":"Compact Sidearm Mk.4","class":"sidearm","damage":28,"cooldown":480,"weight":1.25,"level":18,"rarity":"epic"},{"id":"weapon_042","name":"Service Pistol Mk.4","class":"sidearm","damage":37,"cooldown":540,"weight":1.35,"level":18,"rarity":"epic"},{"id":"weapon_043","name":"Heavy Revolver Mk.4","class":"sidearm","damage":57,"cooldown":720,"weight":1.75,"level":18,"rarity":"epic"},{"id":"weapon_044","name":"Scout Carbine Mk.4","class":"rifle","damage":46,"cooldown":510,"weight":1.55,"level":18,"rarity":"epic"},{"id":"weapon_045","name":"Patrol Rifle Mk.4","class":"rifle","damage":55,"cooldown":540,"weight":1.65,"level":18,"rarity":"epic"},{"id":"weapon_046","name":"Marksman Rifle Mk.4","class":"rifle","damage":87,"cooldown":840,"weight":1.95,"level":18,"rarity":"epic"},{"id":"weapon_047","name":"Breach Shotgun Mk.4","class":"shotgun","damage":99,"cooldown":960,"weight":2.15,"level":18,"rarity":"epic"},{"id":"weapon_048","name":"Suppressed Carbine Mk.4","class":"rifle","damage":51,"cooldown":480,"weight":1.65,"level":18,"rarity":"epic"},{"id":"weapon_049","name":"Service Knife Mk.5","class":"melee","damage":20,"cooldown":600,"weight":1.3,"level":24,"rarity":"legendary"},{"id":"weapon_050","name":"Pipe Wrench Mk.5","class":"melee","damage":28,"cooldown":660,"weight":1.6,"level":24,"rarity":"legendary"},{"id":"weapon_051","name":"Field Machete Mk.5","class":"melee","damage":36,"cooldown":600,"weight":1.8,"level":24,"rarity":"legendary"},{"id":"weapon_052","name":"Ranger Blade Mk.5","class":"melee","damage":47,"cooldown":600,"weight":2.0,"level":24,"rarity":"legendary"},{"id":"weapon_053","name":"Compact Sidearm Mk.5","class":"sidearm","damage":31,"cooldown":480,"weight":1.4,"level":24,"rarity":"legendary"},{"id":"weapon_054","name":"Service Pistol Mk.5","class":"sidearm","damage":42,"cooldown":540,"weight":1.5,"level":24,"rarity":"legendary"},{"id":"weapon_055","name":"Heavy Revolver Mk.5","class":"sidearm","damage":63,"cooldown":720,"weight":1.9,"level":24,"rarity":"legendary"},{"id":"weapon_056","name":"Scout Carbine Mk.5","class":"rifle","damage":52,"cooldown":510,"weight":1.7,"level":24,"rarity":"legendary"},{"id":"weapon_057","name":"Patrol Rifle Mk.5","class":"rifle","damage":62,"cooldown":540,"weight":1.8,"level":24,"rarity":"legendary"},{"id":"weapon_058","name":"Marksman Rifle Mk.5","class":"rifle","damage":97,"cooldown":840,"weight":2.1,"level":24,"rarity":"legendary"},{"id":"weapon_059","name":"Breach Shotgun Mk.5","class":"shotgun","damage":110,"cooldown":960,"weight":2.3,"level":24,"rarity":"legendary"},{"id":"weapon_060","name":"Suppressed Carbine Mk.5","class":"rifle","damage":57,"cooldown":480,"weight":1.8,"level":24,"rarity":"legendary"},{"id":"weapon_061","name":"Service Knife Mk.6","class":"melee","damage":22,"cooldown":600,"weight":1.45,"level":30,"rarity":"legendary"},{"id":"weapon_062","name":"Pipe Wrench Mk.6","class":"melee","damage":31,"cooldown":660,"weight":1.75,"level":30,"rarity":"legendary"},{"id":"weapon_063","name":"Field Machete Mk.6","class":"melee","damage":40,"cooldown":600,"weight":1.95,"level":30,"rarity":"legendary"},{"id":"weapon_064","name":"Ranger Blade Mk.6","class":"melee","damage":51,"cooldown":600,"weight":2.15,"level":30,"rarity":"legendary"},{"id":"weapon_065","name":"Compact Sidearm Mk.6","class":"sidearm","damage":35,"cooldown":480,"weight":1.55,"level":30,"rarity":"legendary"},{"id":"weapon_066","name":"Service Pistol Mk.6","class":"sidearm","damage":46,"cooldown":540,"weight":1.65,"level":30,"rarity":"legendary"},{"id":"weapon_067","name":"Heavy Revolver Mk.6","class":"sidearm","damage":70,"cooldown":720,"weight":2.05,"level":30,"rarity":"legendary"},{"id":"weapon_068","name":"Scout Carbine Mk.6","class":"rifle","damage":57,"cooldown":510,"weight":1.85,"level":30,"rarity":"legendary"},{"id":"weapon_069","name":"Patrol Rifle Mk.6","class":"rifle","damage":68,"cooldown":540,"weight":1.95,"level":30,"rarity":"legendary"},{"id":"weapon_070","name":"Marksman Rifle Mk.6","class":"rifle","damage":107,"cooldown":840,"weight":2.25,"level":30,"rarity":"legendary"},{"id":"weapon_071","name":"Breach Shotgun Mk.6","class":"shotgun","damage":122,"cooldown":960,"weight":2.45,"level":30,"rarity":"legendary"},{"id":"weapon_072","name":"Suppressed Carbine Mk.6","class":"rifle","damage":62,"cooldown":480,"weight":1.95,"level":30,"rarity":"legendary"}];
+const ARMOR = [{"id":"armor_001","name":"Padded Jacket","reduction":0.08,"durability":100,"weight":5.0,"level":0},{"id":"armor_002","name":"Ranger Vest","reduction":0.092,"durability":100,"weight":5.0,"level":0},{"id":"armor_003","name":"Composite Vest","reduction":0.104,"durability":100,"weight":5.0,"level":0},{"id":"armor_004","name":"Patrol Harness","reduction":0.116,"durability":100,"weight":5.0,"level":0},{"id":"armor_005","name":"Reinforced Carrier","reduction":0.08,"durability":100,"weight":5.0,"level":0},{"id":"armor_006","name":"Hazmat Shell","reduction":0.092,"durability":100,"weight":5.0,"level":0},{"id":"armor_007","name":"Ceramic Rig","reduction":0.104,"durability":100,"weight":5.0,"level":0},{"id":"armor_008","name":"Bulwark Plate","reduction":0.116,"durability":100,"weight":5.0,"level":0},{"id":"armor_009","name":"Padded Jacket Mk.2","reduction":0.135,"durability":145,"weight":6.4,"level":9},{"id":"armor_010","name":"Ranger Vest Mk.2","reduction":0.147,"durability":145,"weight":6.4,"level":9},{"id":"armor_011","name":"Composite Vest Mk.2","reduction":0.159,"durability":145,"weight":6.4,"level":9},{"id":"armor_012","name":"Patrol Harness Mk.2","reduction":0.171,"durability":145,"weight":6.4,"level":9},{"id":"armor_013","name":"Reinforced Carrier Mk.2","reduction":0.135,"durability":145,"weight":6.4,"level":9},{"id":"armor_014","name":"Hazmat Shell Mk.2","reduction":0.147,"durability":145,"weight":6.4,"level":9},{"id":"armor_015","name":"Ceramic Rig Mk.2","reduction":0.159,"durability":145,"weight":6.4,"level":9},{"id":"armor_016","name":"Bulwark Plate Mk.2","reduction":0.171,"durability":145,"weight":6.4,"level":9},{"id":"armor_017","name":"Padded Jacket Mk.3","reduction":0.19,"durability":190,"weight":7.8,"level":18},{"id":"armor_018","name":"Ranger Vest Mk.3","reduction":0.202,"durability":190,"weight":7.8,"level":18},{"id":"armor_019","name":"Composite Vest Mk.3","reduction":0.214,"durability":190,"weight":7.8,"level":18},{"id":"armor_020","name":"Patrol Harness Mk.3","reduction":0.226,"durability":190,"weight":7.8,"level":18},{"id":"armor_021","name":"Reinforced Carrier Mk.3","reduction":0.19,"durability":190,"weight":7.8,"level":18},{"id":"armor_022","name":"Hazmat Shell Mk.3","reduction":0.202,"durability":190,"weight":7.8,"level":18},{"id":"armor_023","name":"Ceramic Rig Mk.3","reduction":0.214,"durability":190,"weight":7.8,"level":18},{"id":"armor_024","name":"Bulwark Plate Mk.3","reduction":0.226,"durability":190,"weight":7.8,"level":18},{"id":"armor_025","name":"Padded Jacket Mk.4","reduction":0.245,"durability":235,"weight":9.2,"level":27},{"id":"armor_026","name":"Ranger Vest Mk.4","reduction":0.257,"durability":235,"weight":9.2,"level":27},{"id":"armor_027","name":"Composite Vest Mk.4","reduction":0.269,"durability":235,"weight":9.2,"level":27},{"id":"armor_028","name":"Patrol Harness Mk.4","reduction":0.281,"durability":235,"weight":9.2,"level":27},{"id":"armor_029","name":"Reinforced Carrier Mk.4","reduction":0.245,"durability":235,"weight":9.2,"level":27},{"id":"armor_030","name":"Hazmat Shell Mk.4","reduction":0.257,"durability":235,"weight":9.2,"level":27},{"id":"armor_031","name":"Ceramic Rig Mk.4","reduction":0.269,"durability":235,"weight":9.2,"level":27},{"id":"armor_032","name":"Bulwark Plate Mk.4","reduction":0.281,"durability":235,"weight":9.2,"level":27}];
+const PERKS = [{"id":"perk_01","name":"FIELD MEDIC","tree":"medical","desc":"Healing items restore 12% more health.","cost":2,"maxRank":3},{"id":"perk_02","name":"HARDENED","tree":"defense","desc":"Reduce incoming damage by 4%.","cost":3,"maxRank":4},{"id":"perk_03","name":"SCAVENGER","tree":"loot","desc":"Increase salvage quality in unsecured caches.","cost":4,"maxRank":3},{"id":"perk_04","name":"LIGHT PACK","tree":"mobility","desc":"Reduce carried weight penalty.","cost":5,"maxRank":4},{"id":"perk_05","name":"ENDURANCE","tree":"stamina","desc":"Increase maximum stamina by 15.","cost":2,"maxRank":3},{"id":"perk_06","name":"TRACKER","tree":"recon","desc":"Reveal nearby hostile activity through objective pings.","cost":3,"maxRank":4},{"id":"perk_07","name":"MARKSMAN","tree":"combat","desc":"Increase ranged critical chance by 3%.","cost":4,"maxRank":3},{"id":"perk_08","name":"GUNSMITH","tree":"craft","desc":"Crafted weapons lose durability more slowly.","cost":5,"maxRank":4},{"id":"perk_09","name":"FORAGER","tree":"survival","desc":"Food restores additional hunger.","cost":2,"maxRank":3},{"id":"perk_10","name":"HYDRATION","tree":"survival","desc":"Water restores additional thirst.","cost":3,"maxRank":4},{"id":"perk_11","name":"MEDICAL TRAINING","tree":"medical","desc":"Bleeding damage is reduced.","cost":4,"maxRank":3},{"id":"perk_12","name":"EXTRACTION EXPERT","tree":"objective","desc":"Extraction channel time is reduced.","cost":5,"maxRank":4},{"id":"perk_13","name":"DEEP POCKETS","tree":"inventory","desc":"Increase effective carry capacity.","cost":2,"maxRank":3},{"id":"perk_14","name":"SALVAGE APPRAISER","tree":"economy","desc":"Sell recovered materials for more credits.","cost":3,"maxRank":4},{"id":"perk_15","name":"NIGHT EYES","tree":"recon","desc":"Improve night-time visibility effect duration.","cost":4,"maxRank":3},{"id":"perk_16","name":"BOSS HUNTER","tree":"combat","desc":"Deal increased damage to elite enemies.","cost":5,"maxRank":4}];
+const QUESTS = [{"id":"quest_001","name":"Recover LOWLANDS: Supply Crates","region":"LOWLANDS","kind":"recover","target":"supply crates","count":2,"reward":80,"xp":100,"desc":"Recover 2 supply crates in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_002","name":"Secure IRON QUARTER: Research Samples","region":"IRON QUARTER","kind":"secure","target":"research samples","count":3,"reward":115,"xp":145,"desc":"Secure 3 research samples in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_003","name":"Deliver GLASS MARSH: Contaminated Caches","region":"GLASS MARSH","kind":"deliver","target":"contaminated caches","count":4,"reward":150,"xp":190,"desc":"Deliver 4 contaminated caches in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_004","name":"Eliminate RED RIDGE: Encrypted Drives","region":"RED RIDGE","kind":"eliminate","target":"encrypted drives","count":5,"reward":185,"xp":235,"desc":"Eliminate 5 encrypted drives in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_005","name":"Survey OLD CITY: Infected Scouts","region":"OLD CITY","kind":"survey","target":"infected scouts","count":6,"reward":220,"xp":280,"desc":"Survey 6 infected scouts in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_006","name":"Disable BLACK VEIL: Field Batteries","region":"BLACK VEIL","kind":"disable","target":"field batteries","count":7,"reward":255,"xp":325,"desc":"Disable 7 field batteries in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_007","name":"Protect NORTH FIELDS: Medical Bundles","region":"NORTH FIELDS","kind":"protect","target":"medical bundles","count":8,"reward":290,"xp":100,"desc":"Protect 8 medical bundles in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_008","name":"Extract ASH COAST: Signal Relays","region":"ASH COAST","kind":"extract","target":"signal relays","count":2,"reward":325,"xp":145,"desc":"Extract 2 signal relays in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_009","name":"Investigate LOWLANDS: Lost Patrol Tags","region":"LOWLANDS","kind":"investigate","target":"lost patrol tags","count":3,"reward":80,"xp":190,"desc":"Investigate 3 lost patrol tags in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_010","name":"Repair IRON QUARTER: Raider Leaders","region":"IRON QUARTER","kind":"repair","target":"raider leaders","count":4,"reward":115,"xp":235,"desc":"Repair 4 raider leaders in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_011","name":"Recover GLASS MARSH: Supply Crates","region":"GLASS MARSH","kind":"recover","target":"supply crates","count":5,"reward":150,"xp":280,"desc":"Recover 5 supply crates in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_012","name":"Secure RED RIDGE: Research Samples","region":"RED RIDGE","kind":"secure","target":"research samples","count":6,"reward":185,"xp":325,"desc":"Secure 6 research samples in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_013","name":"Deliver OLD CITY: Contaminated Caches","region":"OLD CITY","kind":"deliver","target":"contaminated caches","count":7,"reward":220,"xp":100,"desc":"Deliver 7 contaminated caches in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_014","name":"Eliminate BLACK VEIL: Encrypted Drives","region":"BLACK VEIL","kind":"eliminate","target":"encrypted drives","count":8,"reward":255,"xp":145,"desc":"Eliminate 8 encrypted drives in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_015","name":"Survey NORTH FIELDS: Infected Scouts","region":"NORTH FIELDS","kind":"survey","target":"infected scouts","count":2,"reward":290,"xp":190,"desc":"Survey 2 infected scouts in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_016","name":"Disable ASH COAST: Field Batteries","region":"ASH COAST","kind":"disable","target":"field batteries","count":3,"reward":325,"xp":235,"desc":"Disable 3 field batteries in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_017","name":"Protect LOWLANDS: Medical Bundles","region":"LOWLANDS","kind":"protect","target":"medical bundles","count":4,"reward":80,"xp":280,"desc":"Protect 4 medical bundles in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_018","name":"Extract IRON QUARTER: Signal Relays","region":"IRON QUARTER","kind":"extract","target":"signal relays","count":5,"reward":115,"xp":325,"desc":"Extract 5 signal relays in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_019","name":"Investigate GLASS MARSH: Lost Patrol Tags","region":"GLASS MARSH","kind":"investigate","target":"lost patrol tags","count":6,"reward":150,"xp":100,"desc":"Investigate 6 lost patrol tags in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_020","name":"Repair RED RIDGE: Raider Leaders","region":"RED RIDGE","kind":"repair","target":"raider leaders","count":7,"reward":185,"xp":145,"desc":"Repair 7 raider leaders in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_021","name":"Recover OLD CITY: Supply Crates","region":"OLD CITY","kind":"recover","target":"supply crates","count":8,"reward":220,"xp":190,"desc":"Recover 8 supply crates in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_022","name":"Secure BLACK VEIL: Research Samples","region":"BLACK VEIL","kind":"secure","target":"research samples","count":2,"reward":255,"xp":235,"desc":"Secure 2 research samples in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_023","name":"Deliver NORTH FIELDS: Contaminated Caches","region":"NORTH FIELDS","kind":"deliver","target":"contaminated caches","count":3,"reward":290,"xp":280,"desc":"Deliver 3 contaminated caches in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_024","name":"Eliminate ASH COAST: Encrypted Drives","region":"ASH COAST","kind":"eliminate","target":"encrypted drives","count":4,"reward":325,"xp":325,"desc":"Eliminate 4 encrypted drives in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_025","name":"Survey LOWLANDS: Infected Scouts","region":"LOWLANDS","kind":"survey","target":"infected scouts","count":5,"reward":80,"xp":100,"desc":"Survey 5 infected scouts in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_026","name":"Disable IRON QUARTER: Field Batteries","region":"IRON QUARTER","kind":"disable","target":"field batteries","count":6,"reward":115,"xp":145,"desc":"Disable 6 field batteries in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_027","name":"Protect GLASS MARSH: Medical Bundles","region":"GLASS MARSH","kind":"protect","target":"medical bundles","count":7,"reward":150,"xp":190,"desc":"Protect 7 medical bundles in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_028","name":"Extract RED RIDGE: Signal Relays","region":"RED RIDGE","kind":"extract","target":"signal relays","count":8,"reward":185,"xp":235,"desc":"Extract 8 signal relays in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_029","name":"Investigate OLD CITY: Lost Patrol Tags","region":"OLD CITY","kind":"investigate","target":"lost patrol tags","count":2,"reward":220,"xp":280,"desc":"Investigate 2 lost patrol tags in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_030","name":"Repair BLACK VEIL: Raider Leaders","region":"BLACK VEIL","kind":"repair","target":"raider leaders","count":3,"reward":255,"xp":325,"desc":"Repair 3 raider leaders in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_031","name":"Recover NORTH FIELDS: Supply Crates","region":"NORTH FIELDS","kind":"recover","target":"supply crates","count":4,"reward":290,"xp":100,"desc":"Recover 4 supply crates in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_032","name":"Secure ASH COAST: Research Samples","region":"ASH COAST","kind":"secure","target":"research samples","count":5,"reward":325,"xp":145,"desc":"Secure 5 research samples in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_033","name":"Deliver LOWLANDS: Contaminated Caches","region":"LOWLANDS","kind":"deliver","target":"contaminated caches","count":6,"reward":80,"xp":190,"desc":"Deliver 6 contaminated caches in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_034","name":"Eliminate IRON QUARTER: Encrypted Drives","region":"IRON QUARTER","kind":"eliminate","target":"encrypted drives","count":7,"reward":115,"xp":235,"desc":"Eliminate 7 encrypted drives in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_035","name":"Survey GLASS MARSH: Infected Scouts","region":"GLASS MARSH","kind":"survey","target":"infected scouts","count":8,"reward":150,"xp":280,"desc":"Survey 8 infected scouts in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_036","name":"Disable RED RIDGE: Field Batteries","region":"RED RIDGE","kind":"disable","target":"field batteries","count":2,"reward":185,"xp":325,"desc":"Disable 2 field batteries in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_037","name":"Protect OLD CITY: Medical Bundles","region":"OLD CITY","kind":"protect","target":"medical bundles","count":3,"reward":220,"xp":100,"desc":"Protect 3 medical bundles in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_038","name":"Extract BLACK VEIL: Signal Relays","region":"BLACK VEIL","kind":"extract","target":"signal relays","count":4,"reward":255,"xp":145,"desc":"Extract 4 signal relays in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_039","name":"Investigate NORTH FIELDS: Lost Patrol Tags","region":"NORTH FIELDS","kind":"investigate","target":"lost patrol tags","count":5,"reward":290,"xp":190,"desc":"Investigate 5 lost patrol tags in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_040","name":"Repair ASH COAST: Raider Leaders","region":"ASH COAST","kind":"repair","target":"raider leaders","count":6,"reward":325,"xp":235,"desc":"Repair 6 raider leaders in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_041","name":"Recover LOWLANDS: Supply Crates","region":"LOWLANDS","kind":"recover","target":"supply crates","count":7,"reward":80,"xp":280,"desc":"Recover 7 supply crates in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_042","name":"Secure IRON QUARTER: Research Samples","region":"IRON QUARTER","kind":"secure","target":"research samples","count":8,"reward":115,"xp":325,"desc":"Secure 8 research samples in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_043","name":"Deliver GLASS MARSH: Contaminated Caches","region":"GLASS MARSH","kind":"deliver","target":"contaminated caches","count":2,"reward":150,"xp":100,"desc":"Deliver 2 contaminated caches in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_044","name":"Eliminate RED RIDGE: Encrypted Drives","region":"RED RIDGE","kind":"eliminate","target":"encrypted drives","count":3,"reward":185,"xp":145,"desc":"Eliminate 3 encrypted drives in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_045","name":"Survey OLD CITY: Infected Scouts","region":"OLD CITY","kind":"survey","target":"infected scouts","count":4,"reward":220,"xp":190,"desc":"Survey 4 infected scouts in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_046","name":"Disable BLACK VEIL: Field Batteries","region":"BLACK VEIL","kind":"disable","target":"field batteries","count":5,"reward":255,"xp":235,"desc":"Disable 5 field batteries in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_047","name":"Protect NORTH FIELDS: Medical Bundles","region":"NORTH FIELDS","kind":"protect","target":"medical bundles","count":6,"reward":290,"xp":280,"desc":"Protect 6 medical bundles in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_048","name":"Extract ASH COAST: Signal Relays","region":"ASH COAST","kind":"extract","target":"signal relays","count":7,"reward":325,"xp":325,"desc":"Extract 7 signal relays in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_049","name":"Investigate LOWLANDS: Lost Patrol Tags","region":"LOWLANDS","kind":"investigate","target":"lost patrol tags","count":8,"reward":80,"xp":100,"desc":"Investigate 8 lost patrol tags in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_050","name":"Repair IRON QUARTER: Raider Leaders","region":"IRON QUARTER","kind":"repair","target":"raider leaders","count":2,"reward":115,"xp":145,"desc":"Repair 2 raider leaders in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_051","name":"Recover GLASS MARSH: Supply Crates","region":"GLASS MARSH","kind":"recover","target":"supply crates","count":3,"reward":150,"xp":190,"desc":"Recover 3 supply crates in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_052","name":"Secure RED RIDGE: Research Samples","region":"RED RIDGE","kind":"secure","target":"research samples","count":4,"reward":185,"xp":235,"desc":"Secure 4 research samples in RED RIDGE. Return to the field coordinator to claim the reward."},{"id":"quest_053","name":"Deliver OLD CITY: Contaminated Caches","region":"OLD CITY","kind":"deliver","target":"contaminated caches","count":5,"reward":220,"xp":280,"desc":"Deliver 5 contaminated caches in OLD CITY. Return to the field coordinator to claim the reward."},{"id":"quest_054","name":"Eliminate BLACK VEIL: Encrypted Drives","region":"BLACK VEIL","kind":"eliminate","target":"encrypted drives","count":6,"reward":255,"xp":325,"desc":"Eliminate 6 encrypted drives in BLACK VEIL. Return to the field coordinator to claim the reward."},{"id":"quest_055","name":"Survey NORTH FIELDS: Infected Scouts","region":"NORTH FIELDS","kind":"survey","target":"infected scouts","count":7,"reward":290,"xp":100,"desc":"Survey 7 infected scouts in NORTH FIELDS. Return to the field coordinator to claim the reward."},{"id":"quest_056","name":"Disable ASH COAST: Field Batteries","region":"ASH COAST","kind":"disable","target":"field batteries","count":8,"reward":325,"xp":145,"desc":"Disable 8 field batteries in ASH COAST. Return to the field coordinator to claim the reward."},{"id":"quest_057","name":"Protect LOWLANDS: Medical Bundles","region":"LOWLANDS","kind":"protect","target":"medical bundles","count":2,"reward":80,"xp":190,"desc":"Protect 2 medical bundles in LOWLANDS. Return to the field coordinator to claim the reward."},{"id":"quest_058","name":"Extract IRON QUARTER: Signal Relays","region":"IRON QUARTER","kind":"extract","target":"signal relays","count":3,"reward":115,"xp":235,"desc":"Extract 3 signal relays in IRON QUARTER. Return to the field coordinator to claim the reward."},{"id":"quest_059","name":"Investigate GLASS MARSH: Lost Patrol Tags","region":"GLASS MARSH","kind":"investigate","target":"lost patrol tags","count":4,"reward":150,"xp":280,"desc":"Investigate 4 lost patrol tags in GLASS MARSH. Return to the field coordinator to claim the reward."},{"id":"quest_060","name":"Repair RED RIDGE: Raider Leaders","region":"RED RIDGE","kind":"repair","target":"raider leaders","count":5,"reward":185,"xp":325,"desc":"Repair 5 raider leaders in RED RIDGE. Return to the field coordinator to claim the reward."}];
+const CONTRACTS = [{"id":"contract_001","kind":"bounty","name":"Bounty — LOWLANDS","region":"LOWLANDS","target":"supply crates","reward":160,"xp":180,"duration":900},{"id":"contract_002","kind":"recovery","name":"Recovery — IRON QUARTER","region":"IRON QUARTER","target":"signal relays","reward":205,"xp":250,"duration":1080},{"id":"contract_003","kind":"recon","name":"Recon — GLASS MARSH","region":"GLASS MARSH","target":"infected scouts","reward":250,"xp":320,"duration":1260},{"id":"contract_004","kind":"escort","name":"Escort — RED RIDGE","region":"RED RIDGE","target":"research samples","reward":295,"xp":390,"duration":1440},{"id":"contract_005","kind":"containment","name":"Containment — OLD CITY","region":"OLD CITY","target":"lost patrol tags","reward":340,"xp":460,"duration":1620},{"id":"contract_006","kind":"supply","name":"Supply — BLACK VEIL","region":"BLACK VEIL","target":"field batteries","reward":385,"xp":180,"duration":900},{"id":"contract_007","kind":"bounty","name":"Bounty — NORTH FIELDS","region":"NORTH FIELDS","target":"contaminated caches","reward":430,"xp":250,"duration":1080},{"id":"contract_008","kind":"recovery","name":"Recovery — ASH COAST","region":"ASH COAST","target":"raider leaders","reward":475,"xp":320,"duration":1260},{"id":"contract_009","kind":"recon","name":"Recon — LOWLANDS","region":"LOWLANDS","target":"medical bundles","reward":520,"xp":390,"duration":1440},{"id":"contract_010","kind":"escort","name":"Escort — IRON QUARTER","region":"IRON QUARTER","target":"encrypted drives","reward":160,"xp":460,"duration":1620},{"id":"contract_011","kind":"containment","name":"Containment — GLASS MARSH","region":"GLASS MARSH","target":"supply crates","reward":205,"xp":180,"duration":900},{"id":"contract_012","kind":"supply","name":"Supply — RED RIDGE","region":"RED RIDGE","target":"signal relays","reward":250,"xp":250,"duration":1080},{"id":"contract_013","kind":"bounty","name":"Bounty — OLD CITY","region":"OLD CITY","target":"infected scouts","reward":295,"xp":320,"duration":1260},{"id":"contract_014","kind":"recovery","name":"Recovery — BLACK VEIL","region":"BLACK VEIL","target":"research samples","reward":340,"xp":390,"duration":1440},{"id":"contract_015","kind":"recon","name":"Recon — NORTH FIELDS","region":"NORTH FIELDS","target":"lost patrol tags","reward":385,"xp":460,"duration":1620},{"id":"contract_016","kind":"escort","name":"Escort — ASH COAST","region":"ASH COAST","target":"field batteries","reward":430,"xp":180,"duration":900},{"id":"contract_017","kind":"containment","name":"Containment — LOWLANDS","region":"LOWLANDS","target":"contaminated caches","reward":475,"xp":250,"duration":1080},{"id":"contract_018","kind":"supply","name":"Supply — IRON QUARTER","region":"IRON QUARTER","target":"raider leaders","reward":520,"xp":320,"duration":1260},{"id":"contract_019","kind":"bounty","name":"Bounty — GLASS MARSH","region":"GLASS MARSH","target":"medical bundles","reward":160,"xp":390,"duration":1440},{"id":"contract_020","kind":"recovery","name":"Recovery — RED RIDGE","region":"RED RIDGE","target":"encrypted drives","reward":205,"xp":460,"duration":1620},{"id":"contract_021","kind":"recon","name":"Recon — OLD CITY","region":"OLD CITY","target":"supply crates","reward":250,"xp":180,"duration":900},{"id":"contract_022","kind":"escort","name":"Escort — BLACK VEIL","region":"BLACK VEIL","target":"signal relays","reward":295,"xp":250,"duration":1080},{"id":"contract_023","kind":"containment","name":"Containment — NORTH FIELDS","region":"NORTH FIELDS","target":"infected scouts","reward":340,"xp":320,"duration":1260},{"id":"contract_024","kind":"supply","name":"Supply — ASH COAST","region":"ASH COAST","target":"research samples","reward":385,"xp":390,"duration":1440},{"id":"contract_025","kind":"bounty","name":"Bounty — LOWLANDS","region":"LOWLANDS","target":"lost patrol tags","reward":430,"xp":460,"duration":1620},{"id":"contract_026","kind":"recovery","name":"Recovery — IRON QUARTER","region":"IRON QUARTER","target":"field batteries","reward":475,"xp":180,"duration":900},{"id":"contract_027","kind":"recon","name":"Recon — GLASS MARSH","region":"GLASS MARSH","target":"contaminated caches","reward":520,"xp":250,"duration":1080},{"id":"contract_028","kind":"escort","name":"Escort — RED RIDGE","region":"RED RIDGE","target":"raider leaders","reward":160,"xp":320,"duration":1260},{"id":"contract_029","kind":"containment","name":"Containment — OLD CITY","region":"OLD CITY","target":"medical bundles","reward":205,"xp":390,"duration":1440},{"id":"contract_030","kind":"supply","name":"Supply — BLACK VEIL","region":"BLACK VEIL","target":"encrypted drives","reward":250,"xp":460,"duration":1620},{"id":"contract_031","kind":"bounty","name":"Bounty — NORTH FIELDS","region":"NORTH FIELDS","target":"supply crates","reward":295,"xp":180,"duration":900},{"id":"contract_032","kind":"recovery","name":"Recovery — ASH COAST","region":"ASH COAST","target":"signal relays","reward":340,"xp":250,"duration":1080},{"id":"contract_033","kind":"recon","name":"Recon — LOWLANDS","region":"LOWLANDS","target":"infected scouts","reward":385,"xp":320,"duration":1260},{"id":"contract_034","kind":"escort","name":"Escort — IRON QUARTER","region":"IRON QUARTER","target":"research samples","reward":430,"xp":390,"duration":1440},{"id":"contract_035","kind":"containment","name":"Containment — GLASS MARSH","region":"GLASS MARSH","target":"lost patrol tags","reward":475,"xp":460,"duration":1620},{"id":"contract_036","kind":"supply","name":"Supply — RED RIDGE","region":"RED RIDGE","target":"field batteries","reward":520,"xp":180,"duration":900}];
+const ENEMY_ARCHETYPES = [{"type":"Zombie Walker","tier":1,"health":55,"damage":5.0,"speed":2.3,"reward":18,"xp":25,"radius":18,"elite":false},{"type":"Zombie Lurker","tier":1,"health":72,"damage":6.3,"speed":2.52,"reward":27,"xp":37,"radius":19,"elite":false},{"type":"Shambler","tier":1,"health":89,"damage":7.6,"speed":2.7399999999999998,"reward":36,"xp":49,"radius":20,"elite":false},{"type":"Crawler","tier":1,"health":106,"damage":8.9,"speed":2.96,"reward":45,"xp":61,"radius":21,"elite":true},{"type":"Stalker","tier":2,"health":123,"damage":10.2,"speed":3.1799999999999997,"reward":54,"xp":73,"radius":22,"elite":false},{"type":"Brute","tier":2,"health":140,"damage":11.5,"speed":2.3,"reward":63,"xp":85,"radius":23,"elite":false},{"type":"Mimic","tier":2,"health":157,"damage":12.8,"speed":2.52,"reward":72,"xp":97,"radius":18,"elite":false},{"type":"Netspinner","tier":2,"health":174,"damage":14.1,"speed":2.7399999999999998,"reward":81,"xp":109,"radius":19,"elite":true},{"type":"Shrinkhorn","tier":3,"health":191,"damage":15.4,"speed":2.96,"reward":90,"xp":121,"radius":20,"elite":false},{"type":"Rammer","tier":3,"health":208,"damage":16.700000000000003,"speed":3.1799999999999997,"reward":99,"xp":133,"radius":21,"elite":false},{"type":"Skeleton","tier":3,"health":225,"damage":18.0,"speed":2.3,"reward":108,"xp":145,"radius":22,"elite":false},{"type":"Mummy","tier":3,"health":242,"damage":19.3,"speed":2.52,"reward":117,"xp":157,"radius":23,"elite":true},{"type":"Spider","tier":4,"health":259,"damage":20.6,"speed":2.7399999999999998,"reward":126,"xp":169,"radius":18,"elite":false},{"type":"Goblin Archer","tier":4,"health":276,"damage":21.900000000000002,"speed":2.96,"reward":135,"xp":181,"radius":19,"elite":false},{"type":"Robot Default","tier":4,"health":293,"damage":23.2,"speed":3.1799999999999997,"reward":144,"xp":193,"radius":20,"elite":false},{"type":"Robot Tank","tier":4,"health":310,"damage":24.5,"speed":2.3,"reward":153,"xp":205,"radius":21,"elite":true}];
+const WORLD_EVENTS = [{"id":"event_01","name":"BLACKOUT","desc":"Blackout activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":90000,"reward":100,"threat":1},{"id":"event_02","name":"RED FOG","desc":"Red Fog activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":120000,"reward":118,"threat":2},{"id":"event_03","name":"SUPPLY CONVOY","desc":"Supply Convoy activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":150000,"reward":136,"threat":3},{"id":"event_04","name":"SIGNAL SPIKE","desc":"Signal Spike activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":180000,"reward":154,"threat":4},{"id":"event_05","name":"INFECTED SURGE","desc":"Infected Surge activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":210000,"reward":172,"threat":5},{"id":"event_06","name":"RADIO SILENCE","desc":"Radio Silence activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":90000,"reward":190,"threat":1},{"id":"event_07","name":"ASHFALL FRONT","desc":"Ashfall Front activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":120000,"reward":208,"threat":2},{"id":"event_08","name":"HUNTER PATROL","desc":"Hunter Patrol activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":150000,"reward":226,"threat":3},{"id":"event_09","name":"LOST EXPEDITION","desc":"Lost Expedition activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":180000,"reward":244,"threat":4},{"id":"event_10","name":"POWER RESTORATION","desc":"Power Restoration activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":210000,"reward":262,"threat":5},{"id":"event_11","name":"CONTAINMENT BREACH","desc":"Containment Breach activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":90000,"reward":280,"threat":1},{"id":"event_12","name":"RELIC DROP","desc":"Relic Drop activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":120000,"reward":298,"threat":2},{"id":"event_13","name":"NIGHT RAID","desc":"Night Raid activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":150000,"reward":316,"threat":3},{"id":"event_14","name":"RELAY DEFENSE","desc":"Relay Defense activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":180000,"reward":334,"threat":4},{"id":"event_15","name":"WRECK SALVAGE","desc":"Wreck Salvage activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":210000,"reward":352,"threat":5},{"id":"event_16","name":"ANOMALY PULSE","desc":"Anomaly Pulse activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":90000,"reward":370,"threat":1},{"id":"event_17","name":"DUST STORM","desc":"Dust Storm activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":120000,"reward":388,"threat":2},{"id":"event_18","name":"EVACUATION WINDOW","desc":"Evacuation Window activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":150000,"reward":406,"threat":3},{"id":"event_19","name":"RAIDER UPRISING","desc":"Raider Uprising activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":180000,"reward":424,"threat":4},{"id":"event_20","name":"FIELD HOSPITAL","desc":"Field Hospital activity detected. Operatives in the affected region can earn bonus reputation and supply credits.","duration":210000,"reward":442,"threat":5}];
+const RECIPES = [{"id":"recipe_01","name":"Field Craft 01","item":1314,"qty":1,"a":466,"aqty":2,"b":479,"bqty":1,"station":null},{"id":"recipe_02","name":"Field Craft 02","item":850,"qty":2,"a":470,"aqty":3,"b":572,"bqty":2,"station":570},{"id":"recipe_03","name":"Field Craft 03","item":627,"qty":3,"a":473,"aqty":4,"b":580,"bqty":3,"station":570},{"id":"recipe_04","name":"Field Craft 04","item":570,"qty":1,"a":109,"aqty":5,"b":417,"bqty":4,"station":null},{"id":"recipe_05","name":"Field Craft 05","item":573,"qty":2,"a":479,"aqty":6,"b":466,"bqty":1,"station":570},{"id":"recipe_06","name":"Field Craft 06","item":470,"qty":3,"a":572,"aqty":2,"b":470,"bqty":2,"station":570},{"id":"recipe_07","name":"Field Craft 07","item":473,"qty":1,"a":580,"aqty":3,"b":473,"bqty":3,"station":null},{"id":"recipe_08","name":"Field Craft 08","item":476,"qty":2,"a":417,"aqty":4,"b":109,"bqty":4,"station":570},{"id":"recipe_09","name":"Field Craft 09","item":1314,"qty":3,"a":466,"aqty":5,"b":479,"bqty":1,"station":570},{"id":"recipe_10","name":"Field Craft 10","item":850,"qty":1,"a":470,"aqty":6,"b":572,"bqty":2,"station":null},{"id":"recipe_11","name":"Field Craft 11","item":627,"qty":2,"a":473,"aqty":2,"b":580,"bqty":3,"station":570},{"id":"recipe_12","name":"Field Craft 12","item":570,"qty":3,"a":109,"aqty":3,"b":417,"bqty":4,"station":570},{"id":"recipe_13","name":"Field Craft 13","item":573,"qty":1,"a":479,"aqty":4,"b":466,"bqty":1,"station":null},{"id":"recipe_14","name":"Field Craft 14","item":470,"qty":2,"a":572,"aqty":5,"b":470,"bqty":2,"station":570},{"id":"recipe_15","name":"Field Craft 15","item":473,"qty":3,"a":580,"aqty":6,"b":473,"bqty":3,"station":570},{"id":"recipe_16","name":"Field Craft 16","item":476,"qty":1,"a":417,"aqty":2,"b":109,"bqty":4,"station":null},{"id":"recipe_17","name":"Field Craft 17","item":1314,"qty":2,"a":466,"aqty":3,"b":479,"bqty":1,"station":570},{"id":"recipe_18","name":"Field Craft 18","item":850,"qty":3,"a":470,"aqty":4,"b":572,"bqty":2,"station":570},{"id":"recipe_19","name":"Field Craft 19","item":627,"qty":1,"a":473,"aqty":5,"b":580,"bqty":3,"station":null},{"id":"recipe_20","name":"Field Craft 20","item":570,"qty":2,"a":109,"aqty":6,"b":417,"bqty":4,"station":570},{"id":"recipe_21","name":"Field Craft 21","item":573,"qty":3,"a":479,"aqty":2,"b":466,"bqty":1,"station":570},{"id":"recipe_22","name":"Field Craft 22","item":470,"qty":1,"a":572,"aqty":3,"b":470,"bqty":2,"station":null},{"id":"recipe_23","name":"Field Craft 23","item":473,"qty":2,"a":580,"aqty":4,"b":473,"bqty":3,"station":570},{"id":"recipe_24","name":"Field Craft 24","item":476,"qty":3,"a":417,"aqty":5,"b":109,"bqty":4,"station":570},{"id":"recipe_25","name":"Field Craft 25","item":1314,"qty":1,"a":466,"aqty":6,"b":479,"bqty":1,"station":null},{"id":"recipe_26","name":"Field Craft 26","item":850,"qty":2,"a":470,"aqty":2,"b":572,"bqty":2,"station":570},{"id":"recipe_27","name":"Field Craft 27","item":627,"qty":3,"a":473,"aqty":3,"b":580,"bqty":3,"station":570},{"id":"recipe_28","name":"Field Craft 28","item":570,"qty":1,"a":109,"aqty":4,"b":417,"bqty":4,"station":null},{"id":"recipe_29","name":"Field Craft 29","item":573,"qty":2,"a":479,"aqty":5,"b":466,"bqty":1,"station":570},{"id":"recipe_30","name":"Field Craft 30","item":470,"qty":3,"a":572,"aqty":6,"b":470,"bqty":2,"station":570},{"id":"recipe_31","name":"Field Craft 31","item":473,"qty":1,"a":580,"aqty":2,"b":473,"bqty":3,"station":null},{"id":"recipe_32","name":"Field Craft 32","item":476,"qty":2,"a":417,"aqty":3,"b":109,"bqty":4,"station":570},{"id":"recipe_33","name":"Field Craft 33","item":1314,"qty":3,"a":466,"aqty":4,"b":479,"bqty":1,"station":570},{"id":"recipe_34","name":"Field Craft 34","item":850,"qty":1,"a":470,"aqty":5,"b":572,"bqty":2,"station":null},{"id":"recipe_35","name":"Field Craft 35","item":627,"qty":2,"a":473,"aqty":6,"b":580,"bqty":3,"station":570},{"id":"recipe_36","name":"Field Craft 36","item":570,"qty":3,"a":109,"aqty":2,"b":417,"bqty":4,"station":570},{"id":"recipe_37","name":"Field Craft 37","item":573,"qty":1,"a":479,"aqty":3,"b":466,"bqty":1,"station":null},{"id":"recipe_38","name":"Field Craft 38","item":470,"qty":2,"a":572,"aqty":4,"b":470,"bqty":2,"station":570},{"id":"recipe_39","name":"Field Craft 39","item":473,"qty":3,"a":580,"aqty":5,"b":473,"bqty":3,"station":570},{"id":"recipe_40","name":"Field Craft 40","item":476,"qty":1,"a":417,"aqty":6,"b":109,"bqty":4,"station":null},{"id":"recipe_41","name":"Field Craft 41","item":1314,"qty":2,"a":466,"aqty":2,"b":479,"bqty":1,"station":570},{"id":"recipe_42","name":"Field Craft 42","item":850,"qty":3,"a":470,"aqty":3,"b":572,"bqty":2,"station":570},{"id":"recipe_43","name":"Field Craft 43","item":627,"qty":1,"a":473,"aqty":4,"b":580,"bqty":3,"station":null},{"id":"recipe_44","name":"Field Craft 44","item":570,"qty":2,"a":109,"aqty":5,"b":417,"bqty":4,"station":570},{"id":"recipe_45","name":"Field Craft 45","item":573,"qty":3,"a":479,"aqty":6,"b":466,"bqty":1,"station":570},{"id":"recipe_46","name":"Field Craft 46","item":470,"qty":1,"a":572,"aqty":2,"b":470,"bqty":2,"station":null},{"id":"recipe_47","name":"Field Craft 47","item":473,"qty":2,"a":580,"aqty":3,"b":473,"bqty":3,"station":570},{"id":"recipe_48","name":"Field Craft 48","item":476,"qty":3,"a":417,"aqty":4,"b":109,"bqty":4,"station":570}];
+const DIALOGUE = ["Keep your radio low. The static carries farther than you think.","The roads are not safe after sunset. Stay near the marked routes.","If you find a sealed case, bring it back unopened.","The storm is moving. Do not wait for a perfect haul.","A squad that extracts together gets paid together.","Do not trust an empty building. Check the corners first.","The old relay still works, but something answers every time.","Trade your salvage before you head beyond the perimeter.","Medical supplies are worth more than ammunition out here.","The Black Veil is not a place to learn the basics."];
+
+
+/* ============================================================================
+   03. PLAYER PROFILE, SAVE DATA AND PROGRESSION
+   ============================================================================ */
+
+function defaultProfile(player) {
+  return {
+    id: player.id, name: player.name, level: 1, xp: 0, credits: 250,
+    reputation: 0, faction: null, factionRep: {}, kills: 0, deaths: 0,
+    extractions: 0, bossKills: 0, contractsDone: 0, survivalSeconds: 0,
+    healthBonus: 0, staminaBonus: 0, perkPoints: 0, perks: {},
+    inventory: {}, questHistory: {}, activeQuest: null, activeContracts: [],
+    daily: { day: 0, streak: 0, claimed: false }, lastSeen: now(),
+    settings: { hints: true, autoParty: false, music: true },
+    stats: { damageDealt: 0, damageTaken: 0, distance: 0, lootValue: 0 },
+    flags: { tutorial: false, firstExtract: false, bossIntro: false },
+    session: { hunger: 100, thirst: 100, stamina: 100, radiation: 0,
+      bleed: 0, infection: 0, temperature: 0, downedAt: 0,
+      extractionProgress: 0, region: "LOWLANDS", safe: false,
+      combatAt: 0, lastPos: null, lastMoveAt: now(), combo: 0,
+      streak: 0, lastDamageAt: 0, lastRewardAt: 0 }
+  };
+}
+
+function loadProfile(player) {
+  const raw = safeCall(() => api.storage.get(keyOf(player, "profile")), null);
+  const base = defaultProfile(player);
+  if (!raw || typeof raw !== "object") return base;
+  const merged = Object.assign(base, raw);
+  merged.session = Object.assign(base.session, raw.session || {});
+  merged.stats = Object.assign(base.stats, raw.stats || {});
+  merged.daily = Object.assign(base.daily, raw.daily || {});
+  merged.flags = Object.assign(base.flags, raw.flags || {});
+  merged.settings = Object.assign(base.settings, raw.settings || {});
+  merged.perks = raw.perks || {};
+  merged.inventory = raw.inventory || {};
+  merged.factionRep = raw.factionRep || {};
+  return merged;
+}
+
+function saveProfile(player, force) {
+  if (!player || !api.players.has(player.id)) return false;
+  const profile = S.players[player.id];
+  if (!profile) return false;
+  profile.name = player.name;
+  profile.lastSeen = now();
+  if (!force && now() - (profile._savedAt || 0) < GAME.saveMs) return false;
+  delete profile._savedAt;
+  safeCall(() => api.storage.set(keyOf(player, "profile"), profile), null);
+  profile._savedAt = now();
+  return true;
+}
+
+function xpRequired(level) {
+  return Math.floor(120 + level * 42 + Math.pow(level, 1.55) * 11);
+}
+
+function addXP(player, amount, reason) {
+  const p = S.players[player.id];
+  if (!p) return;
+  p.xp += Math.max(0, Math.floor(amount));
+  let levels = 0;
+  while (p.level < GAME.maxLevel && p.xp >= xpRequired(p.level)) {
+    p.xp -= xpRequired(p.level);
+    p.level++;
+    p.perkPoints += 1;
+    p.healthBonus += 2;
+    p.staminaBonus += 1;
+    levels++;
+  }
+  if (levels) {
+    player.setMaxHealth(GAME.baseHealth + p.healthBonus);
+    player.setHealth(player.getMaxHealth());
+    popup(player, "LEVEL UP", p.level, COLORS.gold);
+    title(player, "LEVEL " + p.level, "Perk point earned", 0xE7B85C);
+    sound(player, "random/orb", 0.8);
+    BOARD.level.set(player.id, p.level, player.name);
+  }
+  if (reason) log("XP", player.name, amount, reason);
+}
+
+function addCredits(player, amount, reason) {
+  const p = S.players[player.id];
+  if (!p) return false;
+  amount = Math.floor(amount);
+  if (amount < 0 && p.credits < -amount) return false;
+  p.credits = clamp(p.credits + amount, 0, GAME.maxWallet);
+  player.setShopBalance("credits", p.credits);
+  popup(player, amount >= 0 ? "+" + amount + " CR" : amount + " CR", Math.abs(amount), amount >= 0 ? COLORS.gold : COLORS.red);
+  if (reason) msg(player, (amount >= 0 ? "Credits received: " : "Credits spent: ") + Math.abs(amount) + " — " + reason, amount >= 0 ? "green" : "red");
+  return true;
+}
+
+function addReputation(player, amount, faction) {
+  const p = S.players[player.id];
+  if (!p) return;
+  p.reputation = Math.max(0, p.reputation + amount);
+  if (faction) p.factionRep[faction] = Math.max(0, (p.factionRep[faction] || 0) + amount);
+}
+
+function inventoryWeight(profile) {
+  let total = 0;
+  for (const k in profile.inventory) {
+    const item = LOOT.find(x => x.id === k);
+    if (item) total += item.weight * profile.inventory[k];
+  }
+  return total;
+}
+
+function addLoot(player, lootId, amount) {
+  const p = S.players[player.id];
+  if (!p) return false;
+  const item = LOOT.find(x => x.id === lootId);
+  if (!item) return false;
+  amount = clamp(Math.floor(amount), 1, 500);
+  if (inventoryWeight(p) + item.weight * amount > GAME.maxInventoryWeight + perkRank(p,"DEEP POCKETS") * 12) {
+    msg(player, "Carry capacity exceeded. Sell or deposit salvage.", "red");
+    return false;
+  }
+  p.inventory[lootId] = clamp((p.inventory[lootId] || 0) + amount, 0, GAME.maxStack);
+  p.stats.lootValue += item.value * amount;
+  msg(player, "+" + amount + " " + item.name, "green");
+  return true;
+}
+
+function removeLoot(profile, lootId, amount) {
+  if (!profile.inventory[lootId] || profile.inventory[lootId] < amount) return false;
+  profile.inventory[lootId] -= amount;
+  if (profile.inventory[lootId] <= 0) delete profile.inventory[lootId];
+  return true;
+}
+
+function perkRank(profile, name) {
+  const perk = PERKS.find(x => x.name === name);
+  return perk ? clamp(profile.perks[perk.id] || 0, 0, perk.maxRank) : 0;
+}
+
+function buyPerk(player, perkId) {
+  const p = S.players[player.id];
+  const perk = PERKS.find(x => x.id === perkId);
+  if (!p || !perk) return;
+  const rank = p.perks[perkId] || 0;
+  if (rank >= perk.maxRank || p.perkPoints < perk.cost) {
+    msg(player, "Not enough perk points or perk is maxed.", "red");
+    return;
+  }
+  p.perkPoints -= perk.cost;
+  p.perks[perkId] = rank + 1;
+  msg(player, perk.name + " upgraded to rank " + (rank + 1), "green");
+  sound(player, "random/orb", 0.5);
+}
+
+function setRegion(profile, position) {
+  let best = "LOWLANDS", bestD = Infinity;
+  for (const r of REGIONS) {
+    const d = Math.sqrt((position.x-r.x)**2 + (position.z-r.z)**2);
+    if (d < bestD) { bestD = d; best = r.name; }
+  }
+  profile.session.region = best;
+  return best;
+}
+
+/* ============================================================================
+   04. ITEM / EQUIPMENT / CRAFTING SYSTEM
+   ============================================================================ */
+
+function equipStarter(player) {
+  player.clearInventory();
+  player.giveItem(850, 1, { name: "Frontier Service Blade", description: "Standard issue close-range weapon.", damage: 18, maxDurability: 180, durability: 180 });
+  player.giveItem(1314, 3, { name: "Field Ration", description: "Restores hunger when consumed." });
+  player.giveItem(1314, 2, { name: "Sealed Water", description: "Restores hydration." });
+  player.setMaxHealth(GAME.baseHealth + (S.players[player.id]?.healthBonus || 0));
+  player.setHealth(player.getMaxHealth());
+  player.setMoveSpeed(GAME.baseMoveSpeed);
+  player.setJumpSpeed(GAME.baseJumpSpeed);
+  player.setGravity(GAME.baseGravity);
+}
+
+function registerCrafting() {
+  api.crafting.removeAll();
+  for (const r of RECIPES) {
+    safeCall(() => api.crafting.addRecipe({
+      itemId: r.item, quantity: r.qty,
+      ingredients: [{ itemId: r.a, quantity: r.aqty }, { itemId: r.b, quantity: r.bqty }],
+      station: r.station || undefined,
+      options: { name: r.name, description: "ASHFALL field fabrication item." }
+    }), null);
+  }
+}
+
+function registerShop() {
+  api.shop.clear();
+  api.shop.addCurrency("credits", { name: "Credits", color: COLORS.gold, source: "manual" });
+  api.shop.addCategory("medical", { name: "Medical" });
+  api.shop.addCategory("field", { name: "Field Gear" });
+  api.shop.addCategory("supply", { name: "Supplies" });
+  const stock = [
+    ["med_bandage","Ragged Bandage","Stops light bleeding.",35,1314,"medical"],
+    ["med_trauma","Trauma Kit","Restores a large amount of health.",150,1314,"medical"],
+    ["water","Sealed Water","Restores hydration.",25,1314,"supply"],
+    ["ration","Field Ration","Restores hunger.",32,1314,"supply"],
+    ["blade","Service Blade","Reliable close-range equipment.",110,850,"field"],
+    ["sidearm","Compact Sidearm","A compact defensive weapon.",280,627,"field"],
+    ["repair","Repair Materials","Field maintenance bundle.",90,466,"field"],
+    ["battery","Signal Battery","Used for relay and event objectives.",75,479,"supply"]
+  ];
+  for (const x of stock) {
+    api.shop.addItem(x[5], { id:x[0], name:x[1], description:x[2], price:{credits:x[3]},
+      color:COLORS.gold, buttonText:"Purchase", purchase:"repeat", state:"available" });
+  }
+}
+
+api.on("shopPurchase", (player, itemId, price) => {
+  if (!api.players.has(player.id)) return;
+  const rewards = {
+    med_bandage: () => player.giveItem(1314,1,{name:"Ragged Bandage",description:"Field dressing."}),
+    med_trauma: () => player.giveItem(1314,1,{name:"Trauma Kit",description:"Emergency medical kit."}),
+    water: () => player.giveItem(1314,1,{name:"Sealed Water",description:"Drink to restore hydration."}),
+    ration: () => player.giveItem(1314,1,{name:"Field Ration",description:"Eat to restore hunger."}),
+    blade: () => player.giveItem(850,1,{name:"Service Blade",damage:22,maxDurability:220,durability:220}),
+    sidearm: () => player.giveItem(627,1,{name:"Compact Sidearm",damage:27,maxDurability:260,durability:260}),
+    repair: () => player.giveItem(466,4,{name:"Repair Materials"}),
+    battery: () => player.giveItem(479,1,{name:"Signal Battery"})
+  };
+  if (rewards[itemId]) rewards[itemId]();
+  if (S.players[player.id]) S.players[player.id].credits = player.getShopBalance("credits");
+  msg(player, "Purchase confirmed: " + itemId, "green");
+});
+
+function consumeSupply(player, kind) {
+  const p = S.players[player.id];
+  if (!p) return;
+  const inv = player.getInventory();
+  const held = player.getHeldItem();
+  if (!held || !held.id) return;
+  const label = (held.name || "").toLowerCase();
+  if (kind === "food" || label.indexOf("ration") >= 0 || label.indexOf("beans") >= 0) {
+    p.session.hunger = clamp(p.session.hunger + 38, 0, 100);
+    p.session.stamina = clamp(p.session.stamina + 10, 0, 100);
+    player.removeItem(held.id,1);
+    popup(player,"FED",38,COLORS.green);
+  } else if (kind === "water" || label.indexOf("water") >= 0) {
+    p.session.thirst = clamp(p.session.thirst + 48,0,100);
+    player.removeItem(held.id,1);
+    popup(player,"HYDRATED",48,COLORS.blue);
+  } else if (label.indexOf("bandage") >= 0 || label.indexOf("trauma") >= 0) {
+    player.heal(label.indexOf("trauma") >= 0 ? 55 : 25);
+    p.session.bleed = Math.max(0,p.session.bleed-2);
+    player.removeItem(held.id,1);
+    popup(player,"TREATED",25,COLORS.green);
+  }
+}
+
+api.on("itemUse", (player, itemId, target) => {
+  if (!S.players[player.id]) return;
+  consumeSupply(player);
+});
+
+/* ============================================================================
+   05. SURVIVAL VITALS, STATUS EFFECTS AND ENVIRONMENT
+   ============================================================================ */
+
+function applyVitals(player, profile, elapsed) {
+  const s = profile.session;
+  const dt = clamp(elapsed / 1000, 0, 4);
+  s.hunger = clamp(s.hunger - CONFIG.hungerDrain * dt, 0, 100);
+  s.thirst = clamp(s.thirst - CONFIG.thirstDrain * dt, 0, 100);
+  const velocity = player.getVelocity();
+  const moving = Math.abs(velocity.x) + Math.abs(velocity.z) > 0.4;
+  if (moving) s.stamina = clamp(s.stamina - CONFIG.staminaDrain * dt, 0, 100);
+  else s.stamina = clamp(s.stamina + CONFIG.staminaRegen * dt, 0, 100);
+  if (s.hunger < CONFIG.starvationThreshold) player.damage(CONFIG.hungerDamage * dt);
+  if (s.thirst < CONFIG.dehydrationThreshold) player.damage(CONFIG.thirstDamage * dt);
+  if (s.bleed > 0) {
+    player.damage(s.bleed * dt);
+    s.bleed = Math.max(0,s.bleed - 0.003 * dt);
+  }
+  if (s.infection > 0.4) {
+    if (Math.random() < 0.04 * dt) player.damage(1.5);
+    s.infection = Math.max(0,s.infection - 0.0005 * dt);
+  }
+  if (s.radiation > 0) {
+    player.damage(CONFIG.radiationDamage * s.radiation * dt);
+    s.radiation = Math.max(0,s.radiation - 0.001 * dt);
+  }
+  if (s.hunger > CONFIG.regenThreshold && s.thirst > CONFIG.regenThreshold && now()-s.lastDamageAt>12000) {
+    player.heal(0.8 * dt);
+  }
+  if (s.stamina < 10 && moving) player.setMoveSpeed(3.2);
+  else player.setMoveSpeed(GAME.baseMoveSpeed + perkRank(profile,"LIGHT PACK")*0.12);
+  if (s.thirst < 20 || s.hunger < 20) action(player, "HUNGER " + Math.floor(s.hunger) + " | THIRST " + Math.floor(s.thirst));
+}
+
+function updateEnvironment(player, profile) {
+  const pos = posOf(player);
+  const region = setRegion(profile,pos);
+  const s = profile.session;
+  const safe = dist2(pos,GAME.spawn) <= CONFIG.safeZoneRadius*CONFIG.safeZoneRadius;
+  s.safe = safe;
+  if (safe) {
+    if (s.radiation > 0) s.radiation = Math.max(0,s.radiation-0.08);
+    s.bleed = Math.max(0,s.bleed-0.03);
+    player.setNaturalRegen(true);
+  } else player.setNaturalRegen(false);
+  const hazardous = region === "BLACK VEIL" || region === "GLASS MARSH";
+  if (hazardous && !safe) s.radiation = clamp(s.radiation + 0.012,0,10);
+  else s.radiation = Math.max(0,s.radiation-0.004);
+  if (S.storm.active && Math.sqrt(pos.x*pos.x+pos.z*pos.z) > S.storm.radius) {
+    player.damage(CONFIG.stormDamage);
+    action(player,"ASHFALL STORM — MOVE INSIDE THE SAFE RING");
+  }
+  if (s.region !== region) {
+    msg(player,"Entering " + region,"green");
+    s.region = region;
+  }
+}
+
+/* ============================================================================
+   06. QUESTS, CONTRACTS, FACTIONS AND DAILY PROGRESSION
+   ============================================================================ */
+
+function assignQuest(player) {
+  const p = S.players[player.id];
+  if (!p || p.activeQuest) return;
+  const candidates = QUESTS.filter(q => !p.questHistory[q.id] && q.region !== "BLACK VEIL");
+  const q = pick(candidates.length ? candidates : QUESTS);
+  p.activeQuest = { id:q.id, progress:0, acceptedAt:now(), completed:false };
+  msg(player,"New operation: " + q.name,"green");
+  player.ui.setWaypoint({id:"quest",position:{x:REGIONS.find(r=>r.name===q.region).x,y:22,z:REGIONS.find(r=>r.name===q.region).z},text:"Quest"});
+}
+
+function progressQuest(player, kind, amount) {
+  const p = S.players[player.id];
+  if (!p || !p.activeQuest) return;
+  const q = QUESTS.find(x=>x.id===p.activeQuest.id);
+  if (!q || q.kind !== kind) return;
+  p.activeQuest.progress += amount || 1;
+  if (p.activeQuest.progress >= q.count) {
+    p.activeQuest.completed = true;
+    msg(player,"Objective complete. Return to a coordinator.","green");
+    player.showPopup({text:"OBJECTIVE",amount:q.reward,color:COLORS.gold});
+  }
+}
+
+function claimQuest(player) {
+  const p = S.players[player.id];
+  if (!p || !p.activeQuest || !p.activeQuest.completed) return;
+  const q = QUESTS.find(x=>x.id===p.activeQuest.id);
+  if (!q) return;
+  addCredits(player,q.reward,"operation reward");
+  addXP(player,q.xp,"quest");
+  addReputation(player,25,p.faction);
+  p.questHistory[q.id]=true;
+  p.activeQuest=null;
+  player.ui.removeWaypoint("quest");
+  msg(player,"Operation archived. A new assignment is available.","green");
+}
+
+function assignContract(player) {
+  const p=S.players[player.id];
+  if (!p || p.activeContracts.length>=GAME.maxContracts) return;
+  const pool=CONTRACTS.filter(c=>!p.activeContracts.some(a=>a.id===c.id));
+  const c=pick(pool);
+  p.activeContracts.push({id:c.id,progress:0,expires:now()+c.duration*1000});
+  msg(player,"Contract accepted: "+c.name,"green");
+}
+
+function completeContract(player, contractId) {
+  const p=S.players[player.id];
+  if(!p)return;
+  const index=p.activeContracts.findIndex(c=>c.id===contractId);
+  if(index<0)return;
+  const c=CONTRACTS.find(x=>x.id===contractId);
+  if(!c)return;
+  p.activeContracts.splice(index,1);
+  p.contractsDone++;
+  addCredits(player,c.reward,"contract completed");
+  addXP(player,c.xp,"contract");
+  BOARD.contracts.increment(player.id,1,player.name);
+}
+
+function dailyReward(player) {
+  const p=S.players[player.id];
+  if(!p)return;
+  const day=Math.floor((now()-S.startedAt)/86400000)+1;
+  if(p.daily.day===day)return;
+  p.daily.streak=p.daily.day===day-1?p.daily.streak+1:1;
+  p.daily.day=day;
+  p.daily.claimed=true;
+  const reward=CONFIG.dailyReward+Math.min(200,p.daily.streak*CONFIG.dailyStreakBonus);
+  addCredits(player,reward,"daily field allowance");
+  addXP(player,80+p.daily.streak*10,"daily");
+  msg(player,"Daily streak: "+p.daily.streak+" day(s).","green");
+}
+
+function chooseFaction(player, factionId) {
+  const p=S.players[player.id];
+  const faction=FACTIONS.find(f=>f.id===factionId);
+  if(!p||!faction)return;
+  if(p.faction){msg(player,"Faction allegiance is already registered.","red");return;}
+  p.faction=factionId;
+  p.factionRep[factionId]=0;
+  addReputation(player,20,factionId);
+  title(player,factionId,"Allegiance registered",0x65A9E8);
+}
+
+/* ============================================================================
+   07. NPC COORDINATORS, DIALOGUE AND UI
+   ============================================================================ */
+
+function spawnCoordinators() {
+  if (api.npc.getAll().length) return;
+  const entries=[
+    {name:"MARA / QUARTERMASTER",x:3,z:2,preset:"salesman",kind:"shop"},
+    {name:"CAPTAIN ROOK",x:-4,z:3,preset:"military",kind:"quest"},
+    {name:"DR. VENN",x:0,z:-5,preset:"doctor",kind:"medical"},
+    {name:"THE CARTOGRAPHER",x:6,z:-3,preset:"wizard",kind:"contract"}
+  ];
+  for(const n of entries){
+    const id=api.npc.spawn({name:n.name,position:{x:n.x,y:22,z:n.z},preset:n.preset,lookAtViewer:true,
+      topLine:{text:n.kind.toUpperCase(),color:COLORS.gold},interact:{kind:"script"}});
+    S.npc[id]=n.kind;
+  }
+}
+
+api.on("npcInteract",(npcId,player)=>{
+  if(!api.players.has(player.id))return;
+  const kind=S.npc[npcId];
+  if(kind==="shop"){player.openShop();return;}
+  if(kind==="quest"){
+    const p=S.players[player.id];
+    if(p.activeQuest&&p.activeQuest.completed)claimQuest(player);
+    else if(!p.activeQuest)assignQuest(player);
+    else msg(player,"Current objective: "+QUESTS.find(q=>q.id===p.activeQuest.id).name);
+    return;
+  }
+  if(kind==="medical"){
+    const p=S.players[player.id];
+    p.session.bleed=0;p.session.infection=0;
+    player.heal(35);
+    addCredits(player,-35,"field treatment");
+    msg(player,"Medical treatment complete.","green");
+    return;
+  }
+  if(kind==="contract"){
+    assignContract(player);
+    const d=player.ui.openDialog({npcId,text:pick(DIALOGUE),title:"FIELD CONTRACTS",choices:["Accept a contract","Not now"]});
+    if(d!==null)S.dialog[d]={kind:"contract",playerId:player.id};
+  }
+});
+
+api.on("dialogChoice",(player,dialogId,choiceIndex)=>{
+  const d=S.dialog[dialogId];
+  if(!d)return;
+  delete S.dialog[dialogId];
+  if(!api.players.has(player.id))return;
+  if(d.kind==="contract"&&choiceIndex===0)assignContract(player);
+  if(d.kind==="faction"&&choiceIndex>=0&&choiceIndex<FACTIONS.length)chooseFaction(player,FACTIONS[choiceIndex].id);
+});
+
+api.on("dialogClose",(player,dialogId,reason)=>{
+  if(S.dialog[dialogId])delete S.dialog[dialogId];
+});
+
+function setupPlayerUI(player) {
+  player.ui.setButton({id:"ashfall_status",text:"STATUS",position:"top1",key:"I",cooldownMs:700});
+  player.ui.setButton({id:"ashfall_quest",text:"MISSION",position:"top2",key:"J",cooldownMs:700});
+  player.ui.setButton({id:"ashfall_party",text:"SQUAD",position:"top3",key:"K",cooldownMs:700});
+  player.ui.setButton({id:"ashfall_extract",text:"EXTRACT",position:"action1",key:"F",cooldownMs:1500});
+  player.ui.setButton({id:"ashfall_perks",text:"PERKS",position:"action2",key:"G",cooldownMs:1000});
+  player.ui.setButton({id:"ashfall_daily",text:"DAILY",position:"action3",key:"H",cooldownMs:1000});
+  player.ui.setBar({id:"ashfall_hunger",value:1,text:"HUNGER",color:COLORS.orange});
+  player.ui.setBar({id:"ashfall_thirst",value:1,text:"THIRST",color:COLORS.blue});
+  player.ui.setWaypoint({id:"safe_hub",position:GAME.spawn,text:"HUB",color:COLORS.green,showDistance:true});
+}
+
+function showStatus(player) {
+  const p=S.players[player.id],s=p.session;
+  const line="LV "+p.level+" | CR "+p.credits+" | HP "+Math.floor(player.getHealth())+
+    " | H "+Math.floor(s.hunger)+" | T "+Math.floor(s.thirst)+" | STA "+Math.floor(s.stamina);
+  const d=player.ui.openDialog({title:"OPERATIVE STATUS",text:line+"\nRegion: "+s.region+"\nFaction: "+(p.faction||"Independent")+"\nXP: "+p.xp+"/"+xpRequired(p.level),choices:["Close"]});
+  if(d!==null)S.dialog[d]={kind:"status",playerId:player.id};
+}
+
+function showQuest(player) {
+  const p=S.players[player.id];
+  if(!p.activeQuest){assignQuest(player);return;}
+  const q=QUESTS.find(x=>x.id===p.activeQuest.id);
+  const d=player.ui.openDialog({title:"ACTIVE OPERATION",text:q.name+"\nProgress: "+p.activeQuest.progress+"/"+q.count+"\nReward: "+q.reward+" CR",choices:["Close","Abandon"]});
+  if(d!==null)S.dialog[d]={kind:"quest",playerId:player.id};
+}
+
+function showPerks(player) {
+  const p=S.players[player.id];
+  const rows=PERKS.slice(0,4).map(x=>x.name+" R"+(p.perks[x.id]||0)).join("\n");
+  const d=player.ui.openDialog({title:"PERK TREE",text:"Points: "+p.perkPoints+"\n"+rows+"\nUse chat command: !perk <number>",choices:["Close"]});
+  if(d!==null)S.dialog[d]={kind:"perks",playerId:player.id};
+}
+
+api.on("buttonClick",(player,buttonId)=>{
+  if(!S.players[player.id])return;
+  if(buttonId==="ashfall_status")showStatus(player);
+  else if(buttonId==="ashfall_quest")showQuest(player);
+  else if(buttonId==="ashfall_perks")showPerks(player);
+  else if(buttonId==="ashfall_daily")dailyReward(player);
+  else if(buttonId==="ashfall_party")showParty(player);
+  else if(buttonId==="ashfall_extract")beginExtraction(player);
+});
+
+/* ============================================================================
+   08. PARTY / SQUAD SYSTEM
+   ============================================================================ */
+
+function partyOf(player) {
+  for(const id in S.parties) if(S.parties[id].members.indexOf(player.id)>=0)return S.parties[id];
+  return null;
+}
+
+function createParty(player) {
+  const id="squad_"+player.id;
+  S.parties[id]={id,leader:player.id,members:[player.id],created:now()};
+  msg(player,"Squad created. Invite players with !invite <name>.", "green");
+  return id;
+}
+
+function invitePlayer(player,name) {
+  const target=api.getPlayer(name);
+  if(!target||target.id===player.id){msg(player,"Player not found.","red");return;}
+  let party=partyOf(player);
+  if(!party)party=S.parties[createParty(player)];
+  if(party.leader!==player.id||party.members.length>=GAME.maxParty){msg(player,"Only the squad leader can invite; squad may be full.","red");return;}
+  S.invites[target.id]={partyId:party.id,expires:now()+30000,from:player.name};
+  msg(target,player.name+" invited you. Type !accept to join.","green");
+  msg(player,"Squad invitation sent.");
+}
+
+function acceptInvite(player) {
+  const inv=S.invites[player.id];
+  if(!inv||inv.expires<now()||!S.parties[inv.partyId]){msg(player,"No valid squad invitation.","red");return;}
+  const old=partyOf(player);
+  if(old)old.members=old.members.filter(id=>id!==player.id);
+  const party=S.parties[inv.partyId];
+  if(party.members.length>=GAME.maxParty){msg(player,"Squad is full.","red");return;}
+  party.members.push(player.id);
+  delete S.invites[player.id];
+  msg(player,"Joined "+inv.from+"'s squad.","green");
+  for(const id of party.members){const p=api.players.get(id);if(p)msg(p,player.name+" joined the squad.");}
+}
+
+function leaveParty(player) {
+  const party=partyOf(player);
+  if(!party)return;
+  party.members=party.members.filter(id=>id!==player.id);
+  if(!party.members.length)delete S.parties[party.id];
+  else if(party.leader===player.id)party.leader=party.members[0];
+  msg(player,"You left the squad.");
+}
+
+function showParty(player) {
+  const party=partyOf(player);
+  const members=party?party.members.map(id=>api.players.get(id)?.name||"Offline").join(", "):"No squad";
+  const d=player.ui.openDialog({title:"SQUAD",text:members+"\nLeader: "+(party?(api.players.get(party.leader)?.name||"Offline"):"—"),choices:["Close"]});
+  if(d!==null)S.dialog[d]={kind:"party",playerId:player.id};
+}
+
+/* ============================================================================
+   09. COMBAT, DAMAGE, ELITES, BOSSES AND KILL TRACKING
+   ============================================================================ */
+
+function damageMultiplier(profile) {
+  return 1 + perkRank(profile,"MARKSMAN")*0.035 + perkRank(profile,"BOSS HUNTER")*0.04;
+}
+
+function onPlayerKill(killer,victim) {
+  if(!killer||!S.players[killer.id])return;
+  const p=S.players[killer.id];
+  p.kills++;
+  p.session.streak++;
+  p.session.combatAt=now();
+  addXP(killer,35+p.session.streak*3,"player elimination");
+  addCredits(killer,20,"hostile operative");
+  BOARD.kills.increment(killer.id,1,killer.name);
+  api.ui.addKillfeedLine({killer,victim,color:COLORS.red});
+}
+
+api.on("playerAttack",(attacker,target,damage,cancel)=>{
+  if(!S.players[attacker.id]||!S.players[target.id])return;
+  const a=S.players[attacker.id],t=S.players[target.id];
+  if(a.session.safe||t.session.safe){cancel();msg(attacker,"Combat is disabled in the hub.","red");return;}
+  if(!GAME.pvpEnabled)return;
+  if(partyOf(attacker)&&partyOf(target)&&partyOf(attacker).id===partyOf(target).id){cancel();return;}
+  a.session.combatAt=now();t.session.combatAt=now();
+});
+
+api.on("playerDamage",(player,amount,cancel,cause,setDamage)=>{
+  const p=S.players[player.id];
+  if(!p)return;
+  p.session.lastDamageAt=now();
+  p.session.streak=0;
+  p.stats.damageTaken+=amount;
+  if(cause&&cause.type==="player"){
+    const attacker=cause.player;
+    if(attacker&&S.players[attacker.id]){
+      const ap=S.players[attacker.id];
+      if(p.session.safe||ap.session.safe){cancel();return;}
+      setDamage(amount*CONFIG.pvpDamageScale);
+      ap.stats.damageDealt+=amount;
+      ap.session.combatAt=now();
+    }
+  }
+  if(amount>=20&&Math.random()<CONFIG.bleedChance)p.session.bleed=clamp(p.session.bleed+0.08,0,1);
+  if(amount>=30&&Math.random()<CONFIG.infectionChance)p.session.infection=clamp(p.session.infection+0.15,0,1);
+});
+
+api.on("playerDeath",(player,killer,cause)=>{
+  const p=S.players[player.id];
+  if(!p)return;
+  p.deaths++;
+  p.session.streak=0;
+  p.session.downedAt=now();
+  if(killer)onPlayerKill(killer,player);
+  saveProfile(player,true);
+});
+
+api.on("mobDamage",(mob,amount,source,cancel,setDamage)=>{
+  const meta=S.enemyMeta[mob.id];
+  if(!meta)return;
+  const attacker=source&&source.player?source.player:null;
+  if(attacker&&S.players[attacker.id]){
+    const p=S.players[attacker.id];
+    p.stats.damageDealt+=amount;
+    if(meta.boss)setDamage(amount*damageMultiplier(p)*1.15);
+    else setDamage(amount*damageMultiplier(p));
+    p.session.combatAt=now();
+  }
+});
+
+api.on("mobDeath",(mob,killer,cause)=>{
+  const meta=S.enemyMeta[mob.id];
+  if(!meta)return;
+  delete S.enemyMeta[mob.id];
+  delete S.enemies[mob.id];
+  if(killer&&S.players[killer.id]){
+    addXP(killer,meta.xp||25,meta.boss?"boss kill":"hostile kill");
+    addCredits(killer,meta.reward||15,"combat reward");
+    progressQuest(killer,"eliminate",1);
+    if(meta.boss){
+      S.boss.mobId=null;S.boss.health=0;
+      S.players[killer.id].bossKills++;
+      BOARD.boss.increment(killer.id,1,killer.name);
+      title(killer,"THREAT NEUTRALIZED","Boss bounty secured",0xE7B85C);
+      api.ui.addKillfeedLine({killer,victim:"ASHFALL BOSS",color:COLORS.gold});
+    }
+  }
+});
+
+api.on("mobAttack",(mob,target,damage,cancel)=>{
+  if(!S.players[target.id])return;
+  const p=S.players[target.id];
+  if(p.session.safe){cancel();return;}
+  p.session.lastDamageAt=now();
+  if(mob.type==="Brute"||mob.type==="Rammer")p.session.bleed=clamp(p.session.bleed+0.12,0,1);
+});
+
+function spawnEnemyNear(player, archetype) {
+  if(api.getMobCount()>=api.getMobLimit())return null;
+  const pos=posOf(player), angle=Math.random()*Math.PI*2, radius=rnd(CONFIG.enemyMinDistance,CONFIG.enemySpawnRadius);
+  const x=Math.round(pos.x+Math.cos(angle)*radius),z=Math.round(pos.z+Math.sin(angle)*radius);
+  const y=safeCall(()=>api.world.getSurfaceY(x,z),pos.y);
+  const id=api.trySpawnMob(archetype.type,x,(y===null?pos.y:y)+1,z);
+  if(id===null)return null;
+  api.setMobMaxHealth(id,archetype.health);
+  api.setMobStats(id,{attackDamage:archetype.damage,walkSpeed:archetype.speed,runSpeed:archetype.speed*1.25,chaseRadius:archetype.radius,attackCooldownMs:1200});
+  api.setMobName(id,archetype.type,{color:archetype.elite?COLORS.red:COLORS.orange});
+  S.enemyMeta[id]={type:archetype.type,tier:archetype.tier,xp:archetype.xp,reward:archetype.reward,elite:archetype.elite,boss:false};
+  S.enemies[id]=true;
+  return id;
+}
+
+function spawnBoss() {
+  if(S.boss.mobId||api.getMobCount()>=api.getMobLimit())return;
+  const type=pick(["Zombie Boss","Robot Boss","Gloommaw","Trex"]);
+  const x=rnd(-80,80),z=rnd(-80,80),y=safeCall(()=>api.world.getSurfaceY(x,z),22);
+  const id=api.trySpawnMob(type,x,(y===null?22:y)+1,z);
+  if(id===null)return;
+  api.setMobMaxHealth(id,CONFIG.bossHealth);
+  api.setMobScale(id,2.5);
+  api.setMobStats(id,{attackDamage:CONFIG.bossDamage,attackCooldownMs:1700,walkSpeed:2.7,runSpeed:4.2,chaseRadius:45});
+  api.setMobName(id,"ASHFALL APEX",{color:"#FF4444"});
+  S.boss={id:"apex_"+now(),mobId:id,nextAt:now()+CONFIG.bossIntervalMs,health:CONFIG.bossHealth};
+  S.enemyMeta[id]={type,boss:true,xp:1800,reward:CONFIG.bossReward,elite:true};
+  S.enemies[id]=true;
+  api.sendTitle("APEX THREAT DETECTED","A major hostile has entered the frontier.",0xFF4444);
+  for(const p of api.players.values())p.ui.setWaypoint({id:"boss",position:{x,y:(y===null?22:y)+1,z},text:"APEX",color:COLORS.red});
+}
+
+function updateBossBar() {
+  if(!S.boss.mobId)return;
+  const mob=api.getMob(S.boss.mobId);
+  if(!mob){S.boss.mobId=null;return;}
+  const max=CONFIG.bossHealth;
+  api.scoreboard.setLine(5,"BOSS HP "+Math.ceil(mob.health)+"/"+max);
+}
+
+/* ============================================================================
+   10. EXTRACTION, STORM, WORLD EVENTS AND LOOT OPERATIONS
+   ============================================================================ */
+
+function beginExtraction(player) {
+  const p=S.players[player.id];
+  if(!p)return;
+  const pos=posOf(player);
+  const distance=Math.sqrt(pos.x*pos.x+pos.z*pos.z);
+  if(distance<CONFIG.safeZoneRadius+12){msg(player,"Move beyond the hub perimeter to extract.","red");return;}
+  if(now()-p.session.combatAt<12000){msg(player,"Extraction denied: recent combat signature.","red");return;}
+  const id=player.id;
+  S.extraction[id]={started:now(),last:now(),position:pos,progress:0};
+  action(player,"EXTRACTION INITIATED — HOLD POSITION");
+}
+
+function updateExtraction(player) {
+  const ex=S.extraction[player.id];
+  if(!ex)return;
+  const p=S.players[player.id],pos=posOf(player);
+  if(!alive(player)){delete S.extraction[player.id];return;}
+  if(dist3(pos,ex.position)>1.8||now()-p.session.combatAt<10000){
+    delete S.extraction[player.id];
+    action(player,"EXTRACTION INTERRUPTED");
+    msg(player,"Extraction interrupted.","red");return;
+  }
+  ex.progress=clamp((now()-ex.started)/CONFIG.extractionHoldMs,0,1);
+  action(player,"EXTRACTION "+Math.floor(ex.progress*100)+"% — HOLD POSITION");
+  if(ex.progress>=1){
+    delete S.extraction[player.id];
+    p.extractions++;p.flags.firstExtract=true;
+    addCredits(player,220,"successful extraction");
+    addXP(player,300,"successful extraction");
+    addReputation(player,35,p.faction);
+    BOARD.extractions.increment(player.id,1,player.name);
+    BOARD.survival.increment(player.id,Math.floor(p.session.survivalSeconds),player.name);
+    player.clearInventory();
+    equipStarter(player);
+    player.setPosition(GAME.spawn.x,GAME.spawn.y,GAME.spawn.z);
+    title(player,"EXTRACTION SUCCESSFUL","Cargo secured • "+p.extractions+" total",0x62C78A);
+    sound(player,"random/orb",0.9);
+  }
+}
+
+function startStorm() {
+  S.storm.active=true;S.storm.started=now();S.storm.radius=GAME.stormStartRadius;
+  api.world.setBorder({shape:"circle",size:GAME.stormStartRadius,shrinkTo:GAME.stormEndRadius,shrinkMs:GAME.stormDurationMs,damagePerSecond:CONFIG.stormDamage});
+  api.sendTitle("ASHFALL FRONT APPROACHING","Return to the safe perimeter.",0xE35D5B);
+}
+
+function updateStorm() {
+  if(!S.storm.active)return;
+  const elapsed=now()-S.storm.started;
+  const t=clamp(elapsed/GAME.stormDurationMs,0,1);
+  S.storm.radius=GAME.stormStartRadius+(GAME.stormEndRadius-GAME.stormStartRadius)*t;
+  if(t>=1){
+    S.storm.active=false;
+    api.world.clearBorder();
+    api.sendTitle("STORM FRONT PASSED","The frontier is stabilizing.",0x62C78A);
+  }
+}
+
+function startWorldEvent() {
+  const event=pick(WORLD_EVENTS);
+  const region=pick(REGIONS);
+  S.event={id:event.id,region:region.name,npcId:null,endsAt:now()+event.duration,nextAt:now()+CONFIG.eventIntervalMs};
+  const x=region.x+rnd(-25,25),z=region.z+rnd(-25,25);
+  const npcId=api.npc.spawn({name:event.name,position:{x,y:22,z},preset:"military",topLine:{text:"LIVE EVENT",color:COLORS.orange},interact:{kind:"script"}});
+  S.npc[npcId]="event";
+  S.event.npcId=npcId;
+  api.sendTitle("LIVE EVENT: "+event.name,event.desc,0xE99B58);
