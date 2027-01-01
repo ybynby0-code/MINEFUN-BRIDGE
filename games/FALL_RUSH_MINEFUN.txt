@@ -1,0 +1,304 @@
+/*
+FALL RUSH — MineFun Custom Mode
+폴가이즈 스타일 장애물 서바이벌 / API 기반 단일 스크립트
+조작: 이동 + 점프. 결승선을 통과하고 추락하지 마세요.
+*/
+
+const STONE = 466;
+const PLANKS = 473;
+const SAND = 417;
+
+const LOBBY_SECONDS = 12;
+const ROUND_LIMITS = [90, 75, 60];
+const FINISH_X = [72, 139, 204];
+const START_X = [4, 82, 148];
+const FLOOR_Y = 19;
+const DEATH_Y = 10;
+
+let phase = "lobby";
+let round = 0;
+let seconds = LOBBY_SECONDS;
+let roundStartedAt = 0;
+let roster = {};
+let roundQualified = {};
+
+function announce(text) {
+  api.chat.sendMessage(api.MessageType.YELLOW, "[FALL RUSH] " + text);
+}
+
+function alivePlayers() {
+  const result = [];
+  for (const [id, p] of api.players) {
+    if (roster[id] && roster[id].inGame && p.isAlive()) result.push(p);
+  }
+  return result;
+}
+
+function buildCourse() {
+  // Lobby and start platform
+  api.fillBlocks({x:-6,y:FLOOR_Y,z:-10},{x:13,y:FLOOR_Y,z:10},PLANKS);
+
+  // Round 1: wide race track with wall gates and stepping gaps
+  api.fillBlocks({x:16,y:FLOOR_Y,z:-7},{x:74,y:FLOOR_Y,z:7},STONE);
+  api.fillBlocks({x:25,y:20,z:-7},{x:25,y:22,z:2},PLANKS);
+  api.fillBlocks({x:25,y:20,z:5},{x:25,y:22,z:7},PLANKS);
+  api.fillBlocks({x:39,y:20,z:-7},{x:39,y:21,z:7},SAND);
+  api.fillBlocks({x:53,y:20,z:-7},{x:53,y:23,z:-1},PLANKS);
+  api.fillBlocks({x:53,y:20,z:2},{x:53,y:23,z:7},PLANKS);
+
+  // Round 2: narrow bridges and alternating barriers
+  api.fillBlocks({x:82,y:FLOOR_Y,z:-3},{x:100,y:FLOOR_Y,z:3},STONE);
+  api.fillBlocks({x:104,y:FLOOR_Y,z:-2},{x:119,y:FLOOR_Y,z:2},PLANKS);
+  api.fillBlocks({x:123,y:FLOOR_Y,z:-3},{x:141,y:FLOOR_Y,z:3},STONE);
+  api.fillBlocks({x:92,y:20,z:-3},{x:92,y:23,z:3},SAND);
+  api.fillBlocks({x:112,y:20,z:-2},{x:112,y:22,z:2},PLANKS);
+  api.fillBlocks({x:132,y:20,z:-3},{x:132,y:23,z:3},SAND);
+
+  // Final: narrow bridge and finish platform
+  api.fillBlocks({x:148,y:FLOOR_Y,z:-3},{x:166,y:FLOOR_Y,z:3},STONE);
+  api.fillBlocks({x:170,y:FLOOR_Y,z:-2},{x:184,y:FLOOR_Y,z:2},PLANKS);
+  api.fillBlocks({x:188,y:FLOOR_Y,z:-5},{x:207,y:FLOOR_Y,z:5},STONE);
+  api.fillBlocks({x:158,y:20,z:-3},{x:158,y:23,z:3},SAND);
+  api.fillBlocks({x:177,y:20,z:-2},{x:177,y:22,z:2},PLANKS);
+  api.fillBlocks({x:196,y:20,z:-5},{x:196,y:24,z:5},SAND);
+
+  // Side rails keep players on the course; gaps remain open below.
+  api.fillBlocks({x:16,y:20,z:-8},{x:207,y:21,z:-8},PLANKS);
+  api.fillBlocks({x:16,y:20,z:8},{x:207,y:21,z:8},PLANKS);
+
+  api.setSpawnPoint(4, 21, 0);
+  api.setDeathLine(DEATH_Y);
+}
+
+function setPlayerReady(p, x, z) {
+  p.setPosition(x, 21, z);
+  p.setHealth(100);
+  p.clearInventory();
+  p.setCanBreak(false);
+  p.setCanPlace(false);
+  p.setKeepInventory(true);
+  p.setNaturalRegen(false);
+  p.setKnockbackMultiplier(1.2, 1.2);
+  p.setMoveSpeed(5.2);
+  p.setJumpSpeed(8);
+}
+
+function updateBoard() {
+  api.scoreboard.setTitle("FALL RUSH");
+  api.scoreboard.setLine(0, "ROUND " + (round + 1) + " / 3");
+  api.scoreboard.setLine(1, "TIME: " + seconds + "s");
+  api.scoreboard.setLine(2, "ALIVE: " + alivePlayers().length);
+  api.scoreboard.setLine(3, "GOAL X: " + FINISH_X[round]);
+}
+
+function beginRound(index) {
+  round = index;
+  phase = "race";
+  seconds = ROUND_LIMITS[round];
+  roundStartedAt = Date.now();
+  roundQualified = {};
+  let slot = 0;
+
+  for (const [id, p] of api.players) {
+    if (!roster[id]) roster[id] = {inGame:true, eliminated:false};
+    if (roster[id].eliminated) continue;
+    roster[id].inGame = true;
+    const z = (slot % 7) - 3;
+    setPlayerReady(p, START_X[round], z);
+    slot++;
+  }
+
+  const names = ["장애물 레이스", "좁은 다리 생존전", "최종 결승"];
+  api.sendTitle("ROUND " + (round + 1), names[round], 0xFFD34E);
+  announce(names[round] + " 시작!");
+}
+
+function eliminate(p, reason) {
+  const r = roster[p.id];
+  if (!r || r.eliminated) return;
+  r.eliminated = true;
+  r.inGame = false;
+  p.setHealth(0);
+  p.setActionBar("탈락: " + reason, 3000);
+  announce(p.name + " 탈락!");
+}
+
+function checkFinish(p) {
+  if (phase !== "race") return;
+  const r = roster[p.id];
+  if (!r || !r.inGame || r.eliminated || roundQualified[p.id]) return;
+  if (p.position.y < DEATH_Y) {
+    eliminate(p, "코스에서 추락");
+    return;
+  }
+  if (p.position.x >= FINISH_X[round]) {
+    roundQualified[p.id] = true;
+    p.setActionBar("결승선 통과!", 3000);
+    p.playSound("random/orb", 0.5);
+  }
+}
+
+function endRound() {
+  const runners = alivePlayers();
+  const qualified = runners.filter(p => roundQualified[p.id]);
+
+  // If nobody reached the line, let the furthest runner advance.
+  if (qualified.length === 0 && runners.length > 0) {
+    runners.sort((a,b) => b.position.x - a.position.x);
+    qualified.push(runners[0]);
+    roundQualified[runners[0].id] = true;
+  }
+
+  qualified.sort((a,b) => b.position.x - a.position.x);
+  const advancingCount = round === 2 ? 1 : Math.max(1, Math.ceil(qualified.length * 0.65));
+  const advancing = qualified.slice(0, advancingCount);
+  const keep = {};
+  for (const p of advancing) keep[p.id] = true;
+
+  for (const p of runners) {
+    if (!keep[p.id]) eliminate(p, "다음 라운드 진출 실패");
+    else p.setActionBar("통과! 다음 라운드 진출", 3500);
+  }
+
+  if (round === 2) {
+    if (advancing.length) {
+      phase = "finished";
+      const champ = advancing[0];
+      api.sendTitle("WINNER!", champ.name + " 우승!", 0xFFD700);
+      announce(champ.name + " 우승!");
+    } else {
+      phase = "finished";
+      api.sendTitle("GAME OVER", "우승자 없음", 0xFFFFFF);
+    }
+    seconds = 10;
+    return;
+  }
+
+  if (advancing.length <= 1) {
+    phase = "finished";
+    if (advancing.length === 1) {
+      api.sendTitle("WINNER!", advancing[0].name + " 우승!", 0xFFD700);
+      announce(advancing[0].name + " 우승!");
+    } else {
+      api.sendTitle("GAME OVER", "우승자 없음", 0xFFFFFF);
+    }
+    seconds = 10;
+    return;
+  }
+
+  phase = "break";
+  seconds = 7;
+  api.sendTitle("ROUND CLEAR", advancing.length + "명 진출", 0x55FF88);
+}
+
+function startMatch() {
+  if (api.players.size < 1) return;
+  roster = {};
+  for (const [id, p] of api.players) roster[id] = {inGame:true, eliminated:false};
+  beginRound(0);
+}
+
+api.setGameOption("pvp", false);
+api.setGameOption("hunger", false);
+api.setGameOption("keepInventory", true);
+api.setSpawnPoint(4, 21, 0);
+api.setDeathLine(DEATH_Y);
+buildCourse();
+
+for (const [id, p] of api.players) {
+  roster[id] = {inGame:true, eliminated:false};
+  setPlayerReady(p, 4, 0);
+}
+
+api.on("join", (p) => {
+  roster[p.id] = {inGame:true, eliminated:false};
+  setPlayerReady(p, 4, 0);
+  p.sendTitle("FALL RUSH", "장애물 서바이벌에 참가했습니다", 0xFFD700);
+  if (phase === "race" || phase === "break") {
+    roster[p.id].inGame = false;
+    p.setActionBar("경기 진행 중 — 다음 경기 대기", 4000);
+  }
+});
+
+api.on("leave", (p) => {
+  if (roster[p.id]) {
+    roster[p.id].inGame = false;
+    roster[p.id].eliminated = true;
+  }
+});
+
+api.on("playerMove", (p, from, to) => {
+  if (phase !== "race") return;
+  const r = roster[p.id];
+  if (!r || !r.inGame || r.eliminated) return;
+  if (to.y < DEATH_Y) eliminate(p, "추락");
+  else if (to.x >= FINISH_X[round]) {
+    roundQualified[p.id] = true;
+    p.setActionBar("결승선 통과!", 2500);
+  }
+});
+
+api.on("playerDeath", (p) => {
+  if (phase === "race") eliminate(p, "탈락");
+});
+
+api.on("playerRespawn", (p) => {
+  const r = roster[p.id];
+  if (phase === "race" && r && r.eliminated) {
+    p.setPosition(4, 21, 0);
+    p.setActionBar("탈락 — 다음 경기까지 대기", 5000);
+  } else {
+    setPlayerReady(p, 4, 0);
+  }
+});
+
+api.on("placeBlock", (p, coords, blockId, cancel) => cancel());
+api.on("breakBlock", (p, coords, cancel) => cancel());
+
+api.on("chat", (p, message, cancel) => {
+  if (message === "!start") {
+    cancel();
+    if (phase === "lobby" || phase === "finished") startMatch();
+  } else if (message === "!fallhelp") {
+    cancel();
+    p.sendMessage(api.MessageType.GREEN, "이동과 점프로 장애물을 넘으세요. 추락하면 탈락합니다. !start 로 경기를 시작합니다.");
+  }
+});
+
+api.setInterval(() => {
+  if (phase === "lobby") {
+    seconds--;
+    if (seconds <= 0) startMatch();
+    else announce("경기 시작까지 " + seconds + "초");
+  } else if (phase === "race") {
+    seconds--;
+    updateBoard();
+    for (const [id, p] of api.players) {
+      const r = roster[id];
+      if (r && r.inGame && !r.eliminated) {
+        p.setActionBar("ROUND " + (round + 1) + " | " + seconds + "초 | GOAL X " + FINISH_X[round], 1200);
+        checkFinish(p);
+      }
+    }
+    if (seconds <= 0) endRound();
+  } else if (phase === "break") {
+    seconds--;
+    if (seconds <= 0) beginRound(round + 1);
+  } else if (phase === "finished") {
+    seconds--;
+    if (seconds <= 0) {
+      phase = "lobby";
+      seconds = LOBBY_SECONDS;
+      round = 0;
+      roster = {};
+      roundQualified = {};
+      for (const [id, p] of api.players) {
+        roster[id] = {inGame:true, eliminated:false};
+        setPlayerReady(p, 4, 0);
+      }
+      api.sendTitle("FALL RUSH", "새 경기를 기다리는 중", 0xFFFFFF);
+    }
+  }
+}, 1000);
+
+announce("FALL RUSH 준비 완료. 자동 카운트다운 중 — !start 로 즉시 시작.");
