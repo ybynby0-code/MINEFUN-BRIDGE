@@ -997,4 +997,434 @@ function startWorldEvent() {
   const npcId=api.npc.spawn({name:event.name,position:{x,y:22,z},preset:"military",topLine:{text:"LIVE EVENT",color:COLORS.orange},interact:{kind:"script"}});
   S.npc[npcId]="event";
   S.event.npcId=npcId;
-  api.sendTitle("LIVE EVENT: "+event.name,event.desc,0xE99B58);
+  api.sendTitle("LIVE EVENT: "+event.name,event.desc,0xE99B58);  api.createText3D({text:event.name,position:{x,y:25,z},color:COLORS.orange,fontSize:1.5,billboard:true,lifetimeMs:event.duration});
+  for(const p of api.players.values())p.ui.setWaypoint({id:"event",position:{x,y:22,z},text:"EVENT",color:COLORS.orange});
+}
+
+function finishWorldEvent() {
+  if(!S.event.id)return;
+  const event=WORLD_EVENTS.find(e=>e.id===S.event.id);
+  for(const p of api.players.values()){
+    const profile=S.players[p.id];
+    if(profile&&profile.session.region===S.event.region){
+      addCredits(p,event.reward,"event participation");
+      addXP(p,120,"world event");
+    }
+    p.ui.removeWaypoint("event");
+  }
+  if(S.event.npcId!==null){api.npc.remove(S.event.npcId);delete S.npc[S.event.npcId];}
+  S.event.id=null;S.event.npcId=null;
+}
+
+function spawnPatrols() {
+  for(const player of api.players.values()){
+    if(!alive(player)||S.players[player.id]?.session.safe)continue;
+    const nearby=api.getMobsInRadius(player.position.x,player.position.y,player.position.z,CONFIG.enemyScanRadius);
+    const hostile=nearby.filter(m=>S.enemyMeta[m.id]&&!S.enemyMeta[m.id].boss).length;
+    if(hostile>=CONFIG.maxEnemyPerPlayer)continue;
+    const options=ENEMY_ARCHETYPES.filter(e=>e.tier<=Math.min(5,1+Math.floor((S.players[player.id].level||1)/12)));
+    const archetype=pick(options);
+    spawnEnemyNear(player,archetype);
+  }
+}
+
+/* ============================================================================
+   11. CHAT COMMAND ROUTER — compact, mobile-friendly text commands
+   ============================================================================ */
+
+function commandHelp(player) {
+  msg(player,"!help !status !quest !claim !contract !daily !party !invite <name> !accept !leave !perk <1-16> !faction <1-4> !extract");
+}
+
+function command(player,message) {
+  if(message.charAt(0)!=="!")return false;
+  const parts=message.trim().split(/\s+/),cmd=parts[0].toLowerCase(),arg=parts.slice(1);
+  const p=S.players[player.id];
+  if(!p)return true;
+  if(cmd==="!help"){commandHelp(player);return true;}
+  if(cmd==="!status"){showStatus(player);return true;}
+  if(cmd==="!quest"){showQuest(player);return true;}
+  if(cmd==="!claim"){claimQuest(player);return true;}
+  if(cmd==="!contract"){assignContract(player);return true;}
+  if(cmd==="!daily"){dailyReward(player);return true;}
+  if(cmd==="!party"){showParty(player);return true;}
+  if(cmd==="!invite"){invitePlayer(player,arg.join(" "));return true;}
+  if(cmd==="!accept"){acceptInvite(player);return true;}
+  if(cmd==="!leave"){leaveParty(player);return true;}
+  if(cmd==="!extract"){beginExtraction(player);return true;}
+  if(cmd==="!perk"){
+    const index=clamp(parseInt(arg[0],10)||1,1,PERKS.length)-1;
+    buyPerk(player,PERKS[index].id);return true;
+  }
+  if(cmd==="!faction"){
+    const index=clamp(parseInt(arg[0],10)||1,1,FACTIONS.length)-1;
+    const faction=FACTIONS[index];
+    if(p.faction){msg(player,"Faction cannot be changed after registration.","red");return true;}
+    chooseFaction(player,faction.id);return true;
+  }
+  if(cmd==="!sell"){
+    const item=LOOT.find(x=>x.id===arg[0]);
+    const amount=clamp(parseInt(arg[1],10)||1,1,100);
+    if(!item||!removeLoot(p,item.id,amount)){msg(player,"Invalid salvage or quantity.","red");return true;}
+    addCredits(player,item.value*amount,"salvage sale");return true;
+  }
+  if(cmd==="!debug"&&player.isGameOwner()){
+    GAME.debug=!GAME.debug;msg(player,"Debug "+(GAME.debug?"enabled":"disabled"));return true;
+  }
+  return true;
+}
+
+api.on("chat",(player,message,cancel)=>{
+  if(message.charAt(0)==="!"){cancel();command(player,message);}
+});
+
+/* ============================================================================
+   12. WORLD PULSE, PLAYER LIFECYCLE AND PERIODIC UPDATES
+   ============================================================================ */
+
+function initializePlayer(player) {
+  if(S.players[player.id])return;
+  S.players[player.id]=loadProfile(player);
+  const p=S.players[player.id];
+  player.setShopBalance("credits", p.credits);
+  equipStarter(player);
+  setupPlayerUI(player);
+  dailyReward(player);
+  if(!p.flags.tutorial){
+    p.flags.tutorial=true;
+    title(player,GAME.title,"Scavenge • Survive • Secure • Extract",0xE7B85C);
+    msg(player,"Welcome, operative. Type !help for commands. Follow the hub waypoint.");
+    msg(player,"Mobile: use the on-screen action buttons. Desktop: use the displayed hotkeys.");
+    if(!p.activeQuest)assignQuest(player);
+  } else title(player,"WELCOME BACK", "Frontier records restored.",0x62C78A);
+  player.setSpawnPoint(GAME.spawn.x,GAME.spawn.y,GAME.spawn.z);
+  player.setKeepInventory(false);
+  player.setNaturalRegen(false);
+  player.setRespawnDelay(3500);
+  player.setKnockbackMultiplier(1,1);
+  p.session.lastPos=posOf(player);
+  log("join",player.name,player.device);
+}
+
+function cleanupPlayer(player) {
+  saveProfile(player,true);
+  delete S.extraction[player.id];
+  delete S.invites[player.id];
+  const party=partyOf(player);
+  if(party){
+    party.members=party.members.filter(id=>id!==player.id);
+    if(!party.members.length)delete S.parties[party.id];
+    else if(party.leader===player.id)party.leader=party.members[0];
+  }
+  delete S.players[player.id];
+}
+
+api.on("join",(player)=>initializePlayer(player));
+api.on("leave",(player)=>cleanupPlayer(player));
+
+api.on("playerRespawn",(player)=>{
+  if(!S.players[player.id])initializePlayer(player);
+  const p=S.players[player.id];
+  player.setPosition(GAME.spawn.x,GAME.spawn.y,GAME.spawn.z);
+  player.setMaxHealth(GAME.baseHealth+p.healthBonus);
+  player.setHealth(Math.max(35,player.getMaxHealth()*0.55));
+  p.session.hunger=Math.max(20,p.session.hunger);
+  p.session.thirst=Math.max(20,p.session.thirst);
+  p.session.bleed=0;
+  p.session.downedAt=0;
+  equipStarter(player);
+  setupPlayerUI(player);
+});
+
+api.on("playerMove",(player,from,to)=>{
+  const p=S.players[player.id];
+  if(!p)return;
+  const d=Math.sqrt((to.x-from.x)**2+(to.z-from.z)**2);
+  if(d>0&&d<18)p.stats.distance+=d;
+  if(d>0.2)p.session.lastMoveAt=now();
+  if(S.extraction[player.id]&&dist3(to,S.extraction[player.id].position)>1.8){
+    delete S.extraction[player.id];
+  }
+});
+
+api.on("playerJump",(player,info)=>{
+  const p=S.players[player.id];
+  if(!p||!info.inAir)return;
+  if(p.session.stamina<12){player.applyImpulse(0,-1.5,0);msg(player,"Too exhausted to jump.","red");return;}
+  p.session.stamina=clamp(p.session.stamina-8,0,100);
+});
+
+api.on("projectileHit",(hit)=>{
+  if(hit.target.type==="player"){
+    const p=S.players[hit.target.player.id];
+    if(p)p.session.lastDamageAt=now();
+  }
+});
+
+function updatePlayer(player,elapsed) {
+  const p=S.players[player.id];
+  if(!p||!alive(player))return;
+  applyVitals(player,p,elapsed);
+  updateEnvironment(player,p);
+  updateExtraction(player);
+  p.session.survivalSeconds+=elapsed/1000;
+  player.ui.setBar({id:"ashfall_hunger",value:p.session.hunger/100,text:"HUNGER "+Math.floor(p.session.hunger),color:COLORS.orange});
+  player.ui.setBar({id:"ashfall_thirst",value:p.session.thirst/100,text:"THIRST "+Math.floor(p.session.thirst),color:COLORS.blue});
+  if(now()-p.session.lastDamageAt>15000&&p.session.bleed===0&&p.session.infection===0) {
+    if(player.getHealth()<player.getMaxHealth())player.heal(0.25);
+  }
+  if(now()-p.session.combatAt>20000&&p.session.stamina<100)p.session.stamina=clamp(p.session.stamina+0.5,0,100);
+  if(!p.session.lastPos || now()-(p.session.lastPos.t||0)>10000){
+    p.session.lastPos={x:player.position.x,y:player.position.y,z:player.position.z,t:now()};
+  }
+  if(now()-p.lastAutosave>GAME.saveMs){saveProfile(player,false);p.lastAutosave=now();}
+}
+
+function updateScoreboard() {
+  api.scoreboard.setTitle("ASHFALL FRONTIER");
+  api.scoreboard.setLine(0,"DAY "+S.day+" | "+S.phase.toUpperCase());
+  api.scoreboard.setLine(1,"OPERATIVES "+api.players.size);
+  api.scoreboard.setLine(2,"THREATS "+api.getMobCount());
+  api.scoreboard.setLine(3,"EVENT "+(S.event.id?"ACTIVE":"STANDBY"));
+  api.scoreboard.setLine(4,"STORM "+(S.storm.active?"CLOSING":"CLEAR"));
+  api.scoreboard.setLine(5,"BOSS "+(S.boss.mobId?"ACTIVE":"DORMANT"));
+}
+
+function worldPulse() {
+  const t=now(),elapsed=t-(S.lastWorldPulse||t);
+  S.lastWorldPulse=t;S.now=t;
+  for(const player of api.players.values())updatePlayer(player,elapsed||GAME.tickMs);
+  if(t-S.lastPatrol>CONFIG.patrolIntervalMs){spawnPatrols();S.lastPatrol=t;}
+  if(t-S.lastEvent>CONFIG.eventIntervalMs){startWorldEvent();S.lastEvent=t;}
+  if(S.event.id&&t>S.event.endsAt)finishWorldEvent();
+  if(t-S.lastBoss>CONFIG.bossIntervalMs&&api.players.size>0){spawnBoss();S.lastBoss=t;}
+  updateStorm();updateBossBar();
+  if(t-S.lastLeaderboard>CONFIG.leaderboardRefreshMs){
+    const top=BOARD.level.getCachedTop(5);
+    for(let i=0;i<top.length;i++)api.scoreboard.setLine(6+i,(i+1)+". "+(top[i].name||top[i].key)+" LV"+top[i].score);
+    S.lastLeaderboard=t;
+  }
+  if(t-S.lastSave>GAME.saveMs){
+    for(const player of api.players.values())saveProfile(player,false);
+    S.lastSave=t;
+  }
+  if(Math.floor((t-S.startedAt)/GAME.dayLengthMs)+1>S.day){
+    S.day++;S.phase=pick(["calm","windy","red fog","cold front"]);
+    api.setTimeOfDay(pick(["sunrise","day","sunset","night"]));
+    api.setAmbienceMusic(pick(["survival/UpperWorld/A Negative","survival/UpperWorld/Fiordo","survival/Night/Aftermath","survival/Cave/Dystopia"]));
+    api.sendTitle("DAY "+S.day,"Frontier conditions have changed.",0xE7B85C);
+  }
+  updateScoreboard();
+}
+
+api.setInterval(worldPulse,GAME.tickMs);
+
+/* ============================================================================
+   13. GAME RULES AND STARTUP
+   ============================================================================ */
+
+function boot() {
+  if(S.initialized)return;
+  S.initialized=true;
+  api.room.setMaxPlayers(32);
+  api.setSpawnPoint(GAME.spawn.x,GAME.spawn.y,GAME.spawn.z);
+  api.setDeathLine(-40);
+  api.setGameOption("pvp",GAME.pvpEnabled);
+  api.setGameOption("damage",true);
+  api.setGameOption("fallDamage",true);
+  api.setGameOption("hunger",false); // custom hunger/thirst model is authoritative
+  api.setGameOption("hostileMobs",false); // director spawns controlled encounter groups
+  api.setGameOption("keepInventory",false);
+  api.setGameOption("naturalRegen",false);
+  api.setGameOption("explosionBlockDamage",false);
+  api.setGameOption("explosionPlayerDamage",true);
+  api.setWeaponsEnabled(true);
+  api.setWeaponDamageMultiplier(1);
+  api.setWeaponMaxDamagePerBullet(90);
+  api.setWeaponBlockBreakingEnabled(false);
+  api.ui.setKillfeedEnabled(true);
+  api.ui.setHitmarkerEnabled(true);
+  api.playerList.setColumns([{id:"kills",label:"KILLS"},{id:"level",label:"LEVEL"},{id:"extract",label:"EXTRACT"}],{sortBy:"level",sortOrder:"desc"});
+  api.setDayNightCycleEnabled(true);
+  api.setDayNightCycleSpeed(1.2);
+  api.setCloudsEnabled(true);
+  api.setEnvironmentLight(0.85);
+  api.setAmbienceMusic("survival/UpperWorld/Fiordo");
+  api.world.setBorder({shape:"circle",size:GAME.worldBorder,damagePerSecond:0});
+  api.setTeleportEnabled("spawn",true);
+  api.setTeleportEnabled("home",false);
+  api.setTeleportEnabled("player",false);
+  registerCrafting();
+  registerShop();
+  spawnCoordinators();
+  for(const player of api.players.values())initializePlayer(player);
+  updateScoreboard();
+  api.log("[ASHFALL] boot complete",GAME.version,"players",api.players.size,"recipes",RECIPES.length);
+}
+
+boot();
+
+/* ============================================================================
+   14. CONTENT VALIDATION AND SAFE MAINTENANCE
+   ============================================================================ */
+
+function validateContent() {
+  const errors=[];
+  for(const q of QUESTS)if(!q.id||!q.reward||!q.count)errors.push("quest:"+q.id);
+  for(const r of RECIPES)if(!Number.isInteger(r.item)||!Number.isInteger(r.a)||!Number.isInteger(r.b))errors.push("recipe:"+r.id);
+  for(const w of WEAPONS)if(w.damage<1||w.damage>1000)errors.push("weapon:"+w.id);
+  return errors;
+}
+
+function maintenanceSweep() {
+  if(S.maintenance)return;
+  S.maintenance=true;
+  for(const id in S.invites)if(S.invites[id].expires<now())delete S.invites[id];
+  for(const id in S.dialog)if(!api.players.has(S.dialog[id].playerId))delete S.dialog[id];
+  for(const id in S.extraction)if(!api.players.has(id))delete S.extraction[id];
+  for(const id in S.enemyMeta)if(!api.getMob(id))delete S.enemyMeta[id];
+  S.maintenance=false;
+}
+
+api.setInterval(maintenanceSweep,30000);
+
+api.on("zoneEnter",(player,zoneId)=>{
+  if(!S.players[player.id])return;
+  if(zoneId==="ashfall_hub")S.players[player.id].session.safe=true;
+});
+api.on("zoneLeave",(player,zoneId)=>{
+  if(!S.players[player.id])return;
+  if(zoneId==="ashfall_hub")S.players[player.id].session.safe=false;
+});
+
+api.on("beforeExplosion",(explosion,cancel,keepBlocks)=>{
+  if(explosion.destroyBlocks)keepBlocks();
+});
+
+api.on("beforeItemCraft",(player,itemId,quantity,recipeId,cancel)=>{
+  const p=S.players[player.id];
+  if(!p)return;
+  if(p.session.safe===false&&player.getHealth()<20){cancel();msg(player,"Crafting interrupted while critically wounded.","red");}
+});
+
+api.on("itemCraft",(player,itemId,quantity,recipeId)=>{
+  if(S.players[player.id])addXP(player,12*quantity,"field crafting");
+});
+
+api.on("activeSlotChange",(player,slot,previousSlot)=>{
+  const p=S.players[player.id];
+  if(p&&slot!==previousSlot)p.session.combo=0;
+});
+
+api.on("buttonRelease",(player,buttonId,heldMs)=>{
+  if(buttonId==="ashfall_extract"&&heldMs<500){
+    const ex=S.extraction[player.id];
+    if(ex){delete S.extraction[player.id];action(player,"EXTRACTION CANCELLED");}
+  }
+});
+
+api.on("blockInteract",(player,coords,blockId,cancel)=>{
+  if(!S.players[player.id])return;
+  // No structure placement or building systems are implemented in this mode.
+  if(blockId===ID.WOODEN_CHEST){
+    const p=S.players[player.id];
+    const loot=pick(LOOT.filter(x=>x.rarity==="common"||x.rarity==="uncommon"));
+    if(addLoot(player,loot.id,1)){
+      cancel();
+      player.playSound("random/orb",0.3);
+      progressQuest(player,"recover",1);
+    }
+  }
+});
+
+api.on("placeBlock",(player,coords,blockId,cancel)=>{
+  // Construction is deliberately excluded; this game loop is focused on survival.
+  cancel();
+});
+
+api.on("breakBlock",(player,coords,cancel)=>{
+  // Resource harvesting is represented by controlled salvage drops, not terrain edits.
+  const profile=S.players[player.id];
+  if(!profile)return;
+  if(Math.random()<0.35){
+    const loot=pick(LOOT.filter(x=>x.category==="material"));
+    addLoot(player,loot.id,1);
+    progressQuest(player,"recover",1);
+  }
+});
+
+api.on("dropPickup",(player,itemId,quantity,cancel)=>{
+  const p=S.players[player.id];
+  if(!p)return;
+  if(inventoryWeight(p)>GAME.maxInventoryWeight){cancel();msg(player,"Your pack is full.","red");}
+});
+
+api.on("playerTouchBorder",(player,info)=>{
+  if(S.players[player.id])action(player,"RETURN TO THE FRONTIER SAFE ZONE");
+});
+
+const CONTENT_SUMMARY = {
+  factions:FACTIONS.length,regions:REGIONS.length,loot:LOOT.length,
+  weapons:WEAPONS.length,armor:ARMOR.length,perks:PERKS.length,
+  quests:QUESTS.length,contracts:CONTRACTS.length,
+  enemyArchetypes:ENEMY_ARCHETYPES.length,worldEvents:WORLD_EVENTS.length,
+  recipes:RECIPES.length
+};
+
+api.log("[ASHFALL] content",JSON.stringify(CONTENT_SUMMARY));
+const CONTENT_ERRORS=validateContent();
+if(CONTENT_ERRORS.length)api.log("[ASHFALL] content validation warnings",CONTENT_ERRORS.slice(0,20).join(","));
+
+/* ============================================================================
+   15. END OF CORE SYSTEMS
+   The following catalogue extensions provide additional mission variants,
+   tactical modifiers, regional intel and progression text. They are data-only:
+   no extra API load is created by merely loading these records.
+   ============================================================================ */
+
+const TACTICAL_MODIFIERS = [{"id":"modifier_001","name":"Crosswind","description":"Projectile travel is less predictable in exposed highland routes.","system":"environment","intensity":1,"duration":60000},{"id":"modifier_004","name":"Night Operations","description":"Hostile patrols are more active after dark.","system":"enemy","intensity":4,"duration":150000},{"id":"modifier_006","name":"Heavy Rain","description":"Open terrain becomes harder to traverse.","system":"environment","intensity":1,"duration":210000},{"id":"modifier_009","name":"Scavenger Rush","description":"Additional salvage containers may appear in the region.","system":"loot","intensity":4,"duration":120000},{"id":"modifier_011","name":"Radio Echo","description":"A false distress signal draws patrols toward the objective.","system":"encounter","intensity":1,"duration":180000},{"id":"modifier_014","name":"Low Visibility / Variant 2","description":"Fog reduces long-range awareness around the objective.","system":"visibility","intensity":4,"duration":90000},{"id":"modifier_017","name":"Signal Interference / Variant 2","description":"Squad waypoint updates may be delayed by anomaly activity.","system":"recon","intensity":2,"duration":180000},{"id":"modifier_019","name":"Dust Veil / Variant 2","description":"The Ashfall front reduces visibility and increases exposure.","system":"hazard","intensity":4,"duration":60000},{"id":"modifier_022","name":"Medical Shortage / Variant 2","description":"Medical supplies are less common but worth more credits.","system":"economy","intensity":2,"duration":150000},{"id":"modifier_025","name":"Crosswind / Variant 3","description":"Projectile travel is less predictable in exposed highland routes.","system":"environment","intensity":5,"duration":60000},{"id":"modifier_027","name":"Unstable Ground / Variant 3","description":"Movement through marsh terrain consumes additional stamina.","system":"mobility","intensity":2,"duration":120000},{"id":"modifier_030","name":"Heavy Rain / Variant 3","description":"Open terrain becomes harder to traverse.","system":"environment","intensity":5,"duration":210000},{"id":"modifier_032","name":"Armored Patrol / Variant 3","description":"A reinforced hostile group guards the recovery point.","system":"combat","intensity":2,"duration":90000},{"id":"modifier_035","name":"Radio Echo / Variant 3","description":"A false distress signal draws patrols toward the objective.","system":"encounter","intensity":5,"duration":180000},{"id":"modifier_038","name":"Low Visibility / Variant 4","description":"Fog reduces long-range awareness around the objective.","system":"visibility","intensity":3,"duration":90000},{"id":"modifier_040","name":"Night Operations / Variant 4","description":"Hostile patrols are more active after dark.","system":"enemy","intensity":5,"duration":150000},{"id":"modifier_043","name":"Dust Veil / Variant 4","description":"The Ashfall front reduces visibility and increases exposure.","system":"hazard","intensity":3,"duration":60000},{"id":"modifier_045","name":"Scavenger Rush / Variant 4","description":"Additional salvage containers may appear in the region.","system":"loot","intensity":5,"duration":120000},{"id":"modifier_048","name":"Power Surge / Variant 4","description":"Relay objectives grant bonus reputation.","system":"objective","intensity":3,"duration":210000}];
+
+const REGIONAL_INTEL = [{"id":"intel_001","region":"LOWLANDS","signal":"A damaged convoy beacon repeats the same three coordinates every hour.","fieldNote":"A convoy cache may contain basic supplies.","priority":1,"expiresMinutes":15},{"id":"intel_004","region":"RED RIDGE","signal":"A mineral scanner registered a dense vein near the upper pass.","fieldNote":"The route is exposed and difficult to defend.","priority":4,"expiresMinutes":30},{"id":"intel_006","region":"BLACK VEIL","signal":"An anomaly has moved beyond the last containment marker.","fieldNote":"Bring protective supplies and leave before the storm.","priority":1,"expiresMinutes":40},{"id":"intel_009","region":"LOWLANDS","signal":"A damaged convoy beacon repeats the same three coordinates every hour.","fieldNote":"A convoy cache may contain basic supplies.","priority":4,"expiresMinutes":15},{"id":"intel_011","region":"GLASS MARSH","signal":"A submerged relay is broadcasting a distress call with no source ID.","fieldNote":"Radiation exposure is elevated around the signal.","priority":1,"expiresMinutes":25},{"id":"intel_014","region":"BLACK VEIL","signal":"An anomaly has moved beyond the last containment marker.","fieldNote":"Bring protective supplies and leave before the storm.","priority":4,"expiresMinutes":40},{"id":"intel_016","region":"ASH COAST","signal":"A wreck has broken open along the western tide line.","fieldNote":"The cargo is exposed but the shoreline is dangerous.","priority":1,"expiresMinutes":50},{"id":"intel_019","region":"GLASS MARSH","signal":"A submerged relay is broadcasting a distress call with no source ID.","fieldNote":"Radiation exposure is elevated around the signal.","priority":4,"expiresMinutes":25},{"id":"intel_021","region":"OLD CITY","signal":"A patrol log mentions a sealed medical wing beneath the avenue.","fieldNote":"Urban patrols may converge on the entrance.","priority":1,"expiresMinutes":35},{"id":"intel_024","region":"ASH COAST","signal":"A wreck has broken open along the western tide line.","fieldNote":"The cargo is exposed but the shoreline is dangerous.","priority":4,"expiresMinutes":50},{"id":"intel_026","region":"IRON QUARTER","signal":"Industrial power readings spike below the old rail depot.","fieldNote":"Expect mechanical hostiles and valuable components.","priority":1,"expiresMinutes":20},{"id":"intel_029","region":"OLD CITY","signal":"A patrol log mentions a sealed medical wing beneath the avenue.","fieldNote":"Urban patrols may converge on the entrance.","priority":4,"expiresMinutes":35},{"id":"intel_031","region":"NORTH FIELDS","signal":"A rural emergency station still has backup power.","fieldNote":"The station may contain food and medical stock.","priority":1,"expiresMinutes":45},{"id":"intel_034","region":"IRON QUARTER","signal":"Industrial power readings spike below the old rail depot.","fieldNote":"Expect mechanical hostiles and valuable components.","priority":4,"expiresMinutes":20},{"id":"intel_036","region":"RED RIDGE","signal":"A mineral scanner registered a dense vein near the upper pass.","fieldNote":"The route is exposed and difficult to defend.","priority":1,"expiresMinutes":30},{"id":"intel_039","region":"NORTH FIELDS","signal":"A rural emergency station still has backup power.","fieldNote":"The station may contain food and medical stock.","priority":4,"expiresMinutes":45},{"id":"intel_041","region":"LOWLANDS","signal":"A damaged convoy beacon repeats the same three coordinates every hour.","fieldNote":"A convoy cache may contain basic supplies.","priority":1,"expiresMinutes":15},{"id":"intel_044","region":"RED RIDGE","signal":"A mineral scanner registered a dense vein near the upper pass.","fieldNote":"The route is exposed and difficult to defend.","priority":4,"expiresMinutes":30},{"id":"intel_046","region":"BLACK VEIL","signal":"An anomaly has moved beyond the last containment marker.","fieldNote":"Bring protective supplies and leave before the storm.","priority":1,"expiresMinutes":40},{"id":"intel_049","region":"LOWLANDS","signal":"A damaged convoy beacon repeats the same three coordinates every hour.","fieldNote":"A convoy cache may contain basic supplies.","priority":4,"expiresMinutes":15},{"id":"intel_051","region":"GLASS MARSH","signal":"A submerged relay is broadcasting a distress call with no source ID.","fieldNote":"Radiation exposure is elevated around the signal.","priority":1,"expiresMinutes":25},{"id":"intel_054","region":"BLACK VEIL","signal":"An anomaly has moved beyond the last containment marker.","fieldNote":"Bring protective supplies and leave before the storm.","priority":4,"expiresMinutes":40},{"id":"intel_056","region":"ASH COAST","signal":"A wreck has broken open along the western tide line.","fieldNote":"The cargo is exposed but the shoreline is dangerous.","priority":1,"expiresMinutes":50},{"id":"intel_059","region":"GLASS MARSH","signal":"A submerged relay is broadcasting a distress call with no source ID.","fieldNote":"Radiation exposure is elevated around the signal.","priority":4,"expiresMinutes":25},{"id":"intel_061","region":"OLD CITY","signal":"A patrol log mentions a sealed medical wing beneath the avenue.","fieldNote":"Urban patrols may converge on the entrance.","priority":1,"expiresMinutes":35},{"id":"intel_064","region":"ASH COAST","signal":"A wreck has broken open along the western tide line.","fieldNote":"The cargo is exposed but the shoreline is dangerous.","priority":4,"expiresMinutes":50}];
+
+const ACHIEVEMENTS = [{"id":"achievement_001","name":"First Blood","description":"Eliminate your first hostile operative.","stat":"kills","target":1,"reward":100},{"id":"achievement_004","name":"Apex Breaker","description":"Defeat an Ashfall Apex threat.","stat":"bossKills","target":1,"reward":500},{"id":"achievement_006","name":"Contractor","description":"Complete ten field contracts.","stat":"contractsDone","target":10,"reward":450},{"id":"achievement_009","name":"Frontier Regular","description":"Complete 25 extractions.","stat":"extractions","target":25,"reward":900},{"id":"achievement_011","name":"First Blood II","description":"Eliminate your first hostile operative.","stat":"kills","target":2,"reward":150},{"id":"achievement_014","name":"Apex Breaker II","description":"Defeat an Ashfall Apex threat.","stat":"bossKills","target":2,"reward":550},{"id":"achievement_016","name":"Contractor II","description":"Complete ten field contracts.","stat":"contractsDone","target":20,"reward":500},{"id":"achievement_019","name":"Frontier Regular II","description":"Complete 25 extractions.","stat":"extractions","target":50,"reward":950},{"id":"achievement_022","name":"Clean Exit II","description":"Complete your first extraction.","stat":"extractions","target":3,"reward":250},{"id":"achievement_024","name":"Apex Breaker II","description":"Defeat an Ashfall Apex threat.","stat":"bossKills","target":3,"reward":600},{"id":"achievement_027","name":"Salvage Baron II","description":"Recover 10000 credits worth of material.","stat":"lootValue","target":30000,"reward":500},{"id":"achievement_029","name":"Frontier Regular II","description":"Complete 25 extractions.","stat":"extractions","target":75,"reward":1000},{"id":"achievement_032","name":"Clean Exit II","description":"Complete your first extraction.","stat":"extractions","target":4,"reward":300},{"id":"achievement_035","name":"Long Haul II","description":"Survive for 60 minutes in one career.","stat":"survivalSeconds","target":14400,"reward":450},{"id":"achievement_037","name":"Salvage Baron II","description":"Recover 10000 credits worth of material.","stat":"lootValue","target":40000,"reward":550},{"id":"achievement_040","name":"Squad Leader II","description":"Create and lead a squad extraction.","stat":"squadExtracts","target":4,"reward":650},{"id":"achievement_042","name":"Clean Exit II","description":"Complete your first extraction.","stat":"extractions","target":5,"reward":350},{"id":"achievement_045","name":"Long Haul II","description":"Survive for 60 minutes in one career.","stat":"survivalSeconds","target":18000,"reward":500},{"id":"achievement_047","name":"Salvage Baron II","description":"Recover 10000 credits worth of material.","stat":"lootValue","target":50000,"reward":600},{"id":"achievement_050","name":"Squad Leader II","description":"Create and lead a squad extraction.","stat":"squadExtracts","target":5,"reward":700}];
+
+const RADIO_LOGS = [{"id":"radio_001","channel":"WARDEN","timestamp":"DAY 1 / 6:00","message":"Keep the southern route open until the medical convoy clears the bridge.","region":"LOWLANDS","priority":1},{"id":"radio_004","channel":"DISTRESS","timestamp":"DAY 1 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"RED RIDGE","priority":4},{"id":"radio_006","channel":"FRONTIER","timestamp":"DAY 1 / 16:00","message":"A sealed cache was located under the rail platform. Recovery is authorized.","region":"BLACK VEIL","priority":1},{"id":"radio_009","channel":"WARDEN","timestamp":"DAY 1 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"LOWLANDS","priority":4},{"id":"radio_011","channel":"VEIL","timestamp":"DAY 2 / 6:00","message":"Keep the southern route open until the medical convoy clears the bridge.","region":"GLASS MARSH","priority":1},{"id":"radio_014","channel":"FRONTIER","timestamp":"DAY 2 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"BLACK VEIL","priority":4},{"id":"radio_016","channel":"DISTRESS","timestamp":"DAY 2 / 16:00","message":"A sealed cache was located under the rail platform. Recovery is authorized.","region":"ASH COAST","priority":1},{"id":"radio_019","channel":"VEIL","timestamp":"DAY 2 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"GLASS MARSH","priority":4},{"id":"radio_021","channel":"WARDEN","timestamp":"DAY 3 / 6:00","message":"Keep the southern route open until the medical convoy clears the bridge.","region":"OLD CITY","priority":1},{"id":"radio_024","channel":"DISTRESS","timestamp":"DAY 3 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"ASH COAST","priority":4},{"id":"radio_026","channel":"FRONTIER","timestamp":"DAY 3 / 16:00","message":"A sealed cache was located under the rail platform. Recovery is authorized.","region":"IRON QUARTER","priority":1},{"id":"radio_029","channel":"WARDEN","timestamp":"DAY 3 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"OLD CITY","priority":4},{"id":"radio_031","channel":"VEIL","timestamp":"DAY 4 / 6:00","message":"Keep the southern route open until the medical convoy clears the bridge.","region":"NORTH FIELDS","priority":1},{"id":"radio_034","channel":"FRONTIER","timestamp":"DAY 4 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"IRON QUARTER","priority":4},{"id":"radio_037","channel":"WARDEN","timestamp":"DAY 4 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"OLD CITY","priority":2},{"id":"radio_039","channel":"VEIL","timestamp":"DAY 4 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"NORTH FIELDS","priority":4},{"id":"radio_042","channel":"FRONTIER","timestamp":"DAY 5 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"IRON QUARTER","priority":2},{"id":"radio_044","channel":"DISTRESS","timestamp":"DAY 5 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"RED RIDGE","priority":4},{"id":"radio_047","channel":"VEIL","timestamp":"DAY 5 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"NORTH FIELDS","priority":2},{"id":"radio_049","channel":"WARDEN","timestamp":"DAY 5 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"LOWLANDS","priority":4},{"id":"radio_052","channel":"DISTRESS","timestamp":"DAY 6 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"RED RIDGE","priority":2},{"id":"radio_054","channel":"FRONTIER","timestamp":"DAY 6 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"BLACK VEIL","priority":4},{"id":"radio_057","channel":"WARDEN","timestamp":"DAY 6 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"LOWLANDS","priority":2},{"id":"radio_059","channel":"VEIL","timestamp":"DAY 6 / 22:00","message":"Apex signatures are rising. All independent teams should return to the perimeter.","region":"GLASS MARSH","priority":4},{"id":"radio_062","channel":"FRONTIER","timestamp":"DAY 7 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"BLACK VEIL","priority":2},{"id":"radio_064","channel":"DISTRESS","timestamp":"DAY 7 / 12:00","message":"We lost contact with the patrol near the Glass Marsh. Assume hostile conditions.","region":"ASH COAST","priority":4},{"id":"radio_067","channel":"VEIL","timestamp":"DAY 7 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"GLASS MARSH","priority":2},{"id":"radio_070","channel":"FRONTIER","timestamp":"DAY 7 / 24:00","message":"The quartermaster has fresh supplies. Do not waste the medical stock.","region":"BLACK VEIL","priority":5},{"id":"radio_072","channel":"DISTRESS","timestamp":"DAY 8 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"ASH COAST","priority":2},{"id":"radio_075","channel":"VEIL","timestamp":"DAY 8 / 14:00","message":"The next storm front is moving faster than the forecast. Pack light.","region":"GLASS MARSH","priority":5},{"id":"radio_077","channel":"WARDEN","timestamp":"DAY 8 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"OLD CITY","priority":2},{"id":"radio_080","channel":"DISTRESS","timestamp":"DAY 8 / 24:00","message":"The quartermaster has fresh supplies. Do not waste the medical stock.","region":"ASH COAST","priority":5},{"id":"radio_082","channel":"FRONTIER","timestamp":"DAY 9 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"IRON QUARTER","priority":2},{"id":"radio_085","channel":"WARDEN","timestamp":"DAY 9 / 14:00","message":"The next storm front is moving faster than the forecast. Pack light.","region":"OLD CITY","priority":5},{"id":"radio_087","channel":"VEIL","timestamp":"DAY 9 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"NORTH FIELDS","priority":2},{"id":"radio_090","channel":"FRONTIER","timestamp":"DAY 9 / 24:00","message":"The quartermaster has fresh supplies. Do not waste the medical stock.","region":"IRON QUARTER","priority":5},{"id":"radio_092","channel":"DISTRESS","timestamp":"DAY 10 / 8:00","message":"Do not approach the old observatory without a second operative.","region":"RED RIDGE","priority":2},{"id":"radio_095","channel":"VEIL","timestamp":"DAY 10 / 14:00","message":"The next storm front is moving faster than the forecast. Pack light.","region":"NORTH FIELDS","priority":5},{"id":"radio_097","channel":"WARDEN","timestamp":"DAY 10 / 18:00","message":"If the lights go out, hold position and wait for the backup channel.","region":"LOWLANDS","priority":2},{"id":"radio_100","channel":"DISTRESS","timestamp":"DAY 10 / 24:00","message":"The quartermaster has fresh supplies. Do not waste the medical stock.","region":"RED RIDGE","priority":5}];
+
+const ENCOUNTER_TABLES = [{"id":"encounter_001","region":"LOWLANDS","primary":"Zombie Walker","secondary":"Shambler","groupSize":1,"eliteChance":0.04,"lootTier":1,"nightBonus":1.0},{"id":"encounter_004","region":"RED RIDGE","primary":"Rammer","secondary":"Zombie Lurker","groupSize":4,"eliteChance":0.145,"lootTier":4,"nightBonus":1.3},{"id":"encounter_006","region":"BLACK VEIL","primary":"Robot Tank","secondary":"Mummy","groupSize":1,"eliteChance":0.215,"lootTier":1,"nightBonus":1.1},{"id":"encounter_009","region":"LOWLANDS","primary":"Shrinkhorn","secondary":"Skeleton","groupSize":4,"eliteChance":0.11,"lootTier":4,"nightBonus":1.0},{"id":"encounter_011","region":"GLASS MARSH","primary":"Robot Default","secondary":"Stalker","groupSize":1,"eliteChance":0.18,"lootTier":1,"nightBonus":1.2},{"id":"encounter_014","region":"BLACK VEIL","primary":"Netspinner","secondary":"Crawler","groupSize":4,"eliteChance":0.075,"lootTier":4,"nightBonus":1.1},{"id":"encounter_016","region":"ASH COAST","primary":"Goblin Archer","secondary":"Goblin Archer","groupSize":1,"eliteChance":0.145,"lootTier":1,"nightBonus":1.3},{"id":"encounter_019","region":"GLASS MARSH","primary":"Mimic","secondary":"Spider","groupSize":4,"eliteChance":0.04,"lootTier":4,"nightBonus":1.2},{"id":"encounter_021","region":"OLD CITY","primary":"Spider","secondary":"Mimic","groupSize":1,"eliteChance":0.11,"lootTier":1,"nightBonus":1.0},{"id":"encounter_024","region":"ASH COAST","primary":"Brute","secondary":"Brute","groupSize":4,"eliteChance":0.215,"lootTier":4,"nightBonus":1.3},{"id":"encounter_026","region":"IRON QUARTER","primary":"Mummy","secondary":"Robot Tank","groupSize":1,"eliteChance":0.075,"lootTier":1,"nightBonus":1.1},{"id":"encounter_029","region":"OLD CITY","primary":"Stalker","secondary":"Robot Default","groupSize":4,"eliteChance":0.18,"lootTier":4,"nightBonus":1.0},{"id":"encounter_031","region":"NORTH FIELDS","primary":"Skeleton","secondary":"Shrinkhorn","groupSize":1,"eliteChance":0.04,"lootTier":1,"nightBonus":1.2},{"id":"encounter_034","region":"IRON QUARTER","primary":"Crawler","secondary":"Netspinner","groupSize":4,"eliteChance":0.145,"lootTier":4,"nightBonus":1.1},{"id":"encounter_036","region":"RED RIDGE","primary":"Rammer","secondary":"Zombie Lurker","groupSize":1,"eliteChance":0.215,"lootTier":1,"nightBonus":1.3},{"id":"encounter_039","region":"NORTH FIELDS","primary":"Shambler","secondary":"Zombie Walker","groupSize":4,"eliteChance":0.11,"lootTier":4,"nightBonus":1.2},{"id":"encounter_041","region":"LOWLANDS","primary":"Shrinkhorn","secondary":"Skeleton","groupSize":1,"eliteChance":0.18,"lootTier":1,"nightBonus":1.0},{"id":"encounter_044","region":"RED RIDGE","primary":"Zombie Lurker","secondary":"Rammer","groupSize":4,"eliteChance":0.075,"lootTier":4,"nightBonus":1.3},{"id":"encounter_046","region":"BLACK VEIL","primary":"Netspinner","secondary":"Crawler","groupSize":1,"eliteChance":0.145,"lootTier":1,"nightBonus":1.1},{"id":"encounter_049","region":"LOWLANDS","primary":"Zombie Walker","secondary":"Shambler","groupSize":4,"eliteChance":0.04,"lootTier":4,"nightBonus":1.0},{"id":"encounter_051","region":"GLASS MARSH","primary":"Mimic","secondary":"Spider","groupSize":1,"eliteChance":0.11,"lootTier":1,"nightBonus":1.2},{"id":"encounter_054","region":"BLACK VEIL","primary":"Robot Tank","secondary":"Mummy","groupSize":4,"eliteChance":0.215,"lootTier":4,"nightBonus":1.1},{"id":"encounter_056","region":"ASH COAST","primary":"Brute","secondary":"Brute","groupSize":1,"eliteChance":0.075,"lootTier":1,"nightBonus":1.3},{"id":"encounter_059","region":"GLASS MARSH","primary":"Robot Default","secondary":"Stalker","groupSize":4,"eliteChance":0.18,"lootTier":4,"nightBonus":1.2},{"id":"encounter_061","region":"OLD CITY","primary":"Stalker","secondary":"Robot Default","groupSize":1,"eliteChance":0.04,"lootTier":1,"nightBonus":1.0},{"id":"encounter_064","region":"ASH COAST","primary":"Goblin Archer","secondary":"Goblin Archer","groupSize":4,"eliteChance":0.145,"lootTier":4,"nightBonus":1.3}];
+
+const LOOT_PROFILES = [{"id":"loot_profile_001","region":"LOWLANDS","common":0.72,"uncommon":0.18,"rare":0.07,"epic":0.02,"legendary":0.005,"container":"locker"},{"id":"loot_profile_004","region":"RED RIDGE","common":0.51,"uncommon":0.255,"rare":0.10600000000000001,"epic":0.02,"legendary":0.011,"container":"medical_box"},{"id":"loot_profile_006","region":"BLACK VEIL","common":0.72,"uncommon":0.205,"rare":0.07,"epic":0.036000000000000004,"legendary":0.007,"container":"field_pack"},{"id":"loot_profile_009","region":"LOWLANDS","common":0.51,"uncommon":0.18,"rare":0.10600000000000001,"epic":0.036000000000000004,"legendary":0.005,"container":"wreck"},{"id":"loot_profile_011","region":"GLASS MARSH","common":0.72,"uncommon":0.22999999999999998,"rare":0.07,"epic":0.028,"legendary":0.009000000000000001,"container":"relay_cache"},{"id":"loot_profile_014","region":"BLACK VEIL","common":0.51,"uncommon":0.205,"rare":0.10600000000000001,"epic":0.028,"legendary":0.007,"container":"supply_case"},{"id":"loot_profile_017","region":"LOWLANDS","common":0.6499999999999999,"uncommon":0.18,"rare":0.082,"epic":0.028,"legendary":0.005,"container":"relay_cache"},{"id":"loot_profile_019","region":"GLASS MARSH","common":0.51,"uncommon":0.22999999999999998,"rare":0.10600000000000001,"epic":0.02,"legendary":0.009000000000000001,"container":"locker"},{"id":"loot_profile_022","region":"BLACK VEIL","common":0.6499999999999999,"uncommon":0.205,"rare":0.082,"epic":0.02,"legendary":0.007,"container":"medical_box"},{"id":"loot_profile_025","region":"LOWLANDS","common":0.43999999999999995,"uncommon":0.18,"rare":0.11800000000000001,"epic":0.02,"legendary":0.005,"container":"locker"},{"id":"loot_profile_027","region":"GLASS MARSH","common":0.6499999999999999,"uncommon":0.22999999999999998,"rare":0.082,"epic":0.036000000000000004,"legendary":0.009000000000000001,"container":"wreck"},{"id":"loot_profile_030","region":"BLACK VEIL","common":0.43999999999999995,"uncommon":0.205,"rare":0.11800000000000001,"epic":0.036000000000000004,"legendary":0.007,"container":"field_pack"},{"id":"loot_profile_032","region":"ASH COAST","common":0.6499999999999999,"uncommon":0.255,"rare":0.082,"epic":0.028,"legendary":0.011,"container":"supply_case"},{"id":"loot_profile_035","region":"GLASS MARSH","common":0.43999999999999995,"uncommon":0.22999999999999998,"rare":0.11800000000000001,"epic":0.028,"legendary":0.009000000000000001,"container":"relay_cache"},{"id":"loot_profile_038","region":"BLACK VEIL","common":0.58,"uncommon":0.205,"rare":0.094,"epic":0.028,"legendary":0.007,"container":"supply_case"},{"id":"loot_profile_040","region":"ASH COAST","common":0.43999999999999995,"uncommon":0.255,"rare":0.11800000000000001,"epic":0.02,"legendary":0.011,"container":"medical_box"},{"id":"loot_profile_043","region":"GLASS MARSH","common":0.58,"uncommon":0.22999999999999998,"rare":0.094,"epic":0.02,"legendary":0.009000000000000001,"container":"locker"},{"id":"loot_profile_045","region":"OLD CITY","common":0.43999999999999995,"uncommon":0.18,"rare":0.11800000000000001,"epic":0.036000000000000004,"legendary":0.005,"container":"wreck"},{"id":"loot_profile_048","region":"ASH COAST","common":0.58,"uncommon":0.255,"rare":0.094,"epic":0.036000000000000004,"legendary":0.011,"container":"field_pack"}];
+
+const FIELD_CODEX = [{"id":"codex_001","category":"Survival","title":"Survival Field Note 1","region":"LOWLANDS","text":"Water is more important than ammunition on a long deployment. Carry a reserve and treat unknown sources. Field report 1 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":0},{"id":"codex_004","category":"Squads","title":"Squads Field Note 4","region":"IRON QUARTER","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 4 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_006","category":"Economy","title":"Economy Field Note 6","region":"ASH COAST","text":"Recovered salvage has a stable trade value. Rare components are better sold after the team has secured its basic kit. Field report 6 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":15},{"id":"codex_009","category":"Patrols","title":"Patrols Field Note 9","region":"LOWLANDS","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 9 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_011","category":"Survival","title":"Survival Field Note 11","region":"NORTH FIELDS","text":"Water is more important than ammunition on a long deployment. Carry a reserve and treat unknown sources. Field report 11 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":30},{"id":"codex_014","category":"Squads","title":"Squads Field Note 14","region":"ASH COAST","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 14 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":3},{"id":"codex_016","category":"Economy","title":"Economy Field Note 16","region":"BLACK VEIL","text":"Recovered salvage has a stable trade value. Rare components are better sold after the team has secured its basic kit. Field report 16 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_019","category":"Patrols","title":"Patrols Field Note 19","region":"NORTH FIELDS","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 19 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":18},{"id":"codex_021","category":"Survival","title":"Survival Field Note 21","region":"OLD CITY","text":"Water is more important than ammunition on a long deployment. Carry a reserve and treat unknown sources. Field report 21 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_024","category":"Squads","title":"Squads Field Note 24","region":"BLACK VEIL","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 24 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":33},{"id":"codex_026","category":"Economy","title":"Economy Field Note 26","region":"RED RIDGE","text":"Recovered salvage has a stable trade value. Rare components are better sold after the team has secured its basic kit. Field report 26 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":3},{"id":"codex_029","category":"Patrols","title":"Patrols Field Note 29","region":"OLD CITY","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 29 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":12},{"id":"codex_031","category":"Survival","title":"Survival Field Note 31","region":"GLASS MARSH","text":"Water is more important than ammunition on a long deployment. Carry a reserve and treat unknown sources. Field report 31 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":18},{"id":"codex_034","category":"Squads","title":"Squads Field Note 34","region":"RED RIDGE","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 34 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":27},{"id":"codex_036","category":"Economy","title":"Economy Field Note 36","region":"IRON QUARTER","text":"Recovered salvage has a stable trade value. Rare components are better sold after the team has secured its basic kit. Field report 36 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":33},{"id":"codex_039","category":"Patrols","title":"Patrols Field Note 39","region":"GLASS MARSH","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 39 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":6},{"id":"codex_042","category":"Combat","title":"Combat Field Note 42","region":"RED RIDGE","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 42 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":15},{"id":"codex_044","category":"Squads","title":"Squads Field Note 44","region":"IRON QUARTER","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 44 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":21},{"id":"codex_047","category":"Progression","title":"Progression Field Note 47","region":"GLASS MARSH","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 47 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":30},{"id":"codex_049","category":"Patrols","title":"Patrols Field Note 49","region":"LOWLANDS","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 49 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":0},{"id":"codex_052","category":"Combat","title":"Combat Field Note 52","region":"IRON QUARTER","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 52 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_054","category":"Squads","title":"Squads Field Note 54","region":"ASH COAST","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 54 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":15},{"id":"codex_057","category":"Progression","title":"Progression Field Note 57","region":"LOWLANDS","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 57 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_059","category":"Patrols","title":"Patrols Field Note 59","region":"NORTH FIELDS","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 59 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":30},{"id":"codex_062","category":"Combat","title":"Combat Field Note 62","region":"ASH COAST","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 62 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":3},{"id":"codex_064","category":"Squads","title":"Squads Field Note 64","region":"BLACK VEIL","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 64 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_067","category":"Progression","title":"Progression Field Note 67","region":"NORTH FIELDS","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 67 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":18},{"id":"codex_069","category":"Patrols","title":"Patrols Field Note 69","region":"OLD CITY","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 69 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_072","category":"Combat","title":"Combat Field Note 72","region":"BLACK VEIL","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 72 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":33},{"id":"codex_074","category":"Squads","title":"Squads Field Note 74","region":"RED RIDGE","text":"A squad shares risk, not inventory. Keep the team together and avoid splitting across the storm line. Field report 74 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":3},{"id":"codex_077","category":"Progression","title":"Progression Field Note 77","region":"OLD CITY","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 77 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":12},{"id":"codex_079","category":"Patrols","title":"Patrols Field Note 79","region":"GLASS MARSH","text":"Hostile patrol density increases away from the hub. Use terrain and distance to avoid unnecessary engagements. Field report 79 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":18},{"id":"codex_082","category":"Combat","title":"Combat Field Note 82","region":"RED RIDGE","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 82 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":27},{"id":"codex_085","category":"Hazards","title":"Hazards Field Note 85","region":"OLD CITY","text":"The Black Veil is contaminated. Exposure accumulates over time and can be reduced by returning to safer ground. Field report 85 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":0},{"id":"codex_087","category":"Progression","title":"Progression Field Note 87","region":"GLASS MARSH","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 87 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":6},{"id":"codex_090","category":"Weather","title":"Weather Field Note 90","region":"RED RIDGE","text":"Time and weather alter the mood and pressure of an operation. The storm boundary is always more important than loot. Field report 90 confirms that operatives in RED RIDGE should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":15},{"id":"codex_092","category":"Combat","title":"Combat Field Note 92","region":"IRON QUARTER","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 92 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":21},{"id":"codex_095","category":"Hazards","title":"Hazards Field Note 95","region":"GLASS MARSH","text":"The Black Veil is contaminated. Exposure accumulates over time and can be reduced by returning to safer ground. Field report 95 confirms that operatives in GLASS MARSH should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":30},{"id":"codex_097","category":"Progression","title":"Progression Field Note 97","region":"LOWLANDS","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 97 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":0},{"id":"codex_100","category":"Weather","title":"Weather Field Note 100","region":"IRON QUARTER","text":"Time and weather alter the mood and pressure of an operation. The storm boundary is always more important than loot. Field report 100 confirms that operatives in IRON QUARTER should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_102","category":"Combat","title":"Combat Field Note 102","region":"ASH COAST","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 102 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":15},{"id":"codex_105","category":"Hazards","title":"Hazards Field Note 105","region":"LOWLANDS","text":"The Black Veil is contaminated. Exposure accumulates over time and can be reduced by returning to safer ground. Field report 105 confirms that operatives in LOWLANDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_107","category":"Progression","title":"Progression Field Note 107","region":"NORTH FIELDS","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 107 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":30},{"id":"codex_110","category":"Weather","title":"Weather Field Note 110","region":"ASH COAST","text":"Time and weather alter the mood and pressure of an operation. The storm boundary is always more important than loot. Field report 110 confirms that operatives in ASH COAST should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":3},{"id":"codex_112","category":"Combat","title":"Combat Field Note 112","region":"BLACK VEIL","text":"Do not fight every patrol. A clean extraction is worth more than a full backpack lost in the field. Field report 112 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":9},{"id":"codex_115","category":"Hazards","title":"Hazards Field Note 115","region":"NORTH FIELDS","text":"The Black Veil is contaminated. Exposure accumulates over time and can be reduced by returning to safer ground. Field report 115 confirms that operatives in NORTH FIELDS should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":18},{"id":"codex_117","category":"Progression","title":"Progression Field Note 117","region":"OLD CITY","text":"Operative levels unlock more perk points. Choose a path that supports the way you play. Field report 117 confirms that operatives in OLD CITY should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":24},{"id":"codex_120","category":"Weather","title":"Weather Field Note 120","region":"BLACK VEIL","text":"Time and weather alter the mood and pressure of an operation. The storm boundary is always more important than loot. Field report 120 confirms that operatives in BLACK VEIL should evaluate risk, preserve supplies, and extract before conditions deteriorate.","unlockLevel":33}];
+
+const SIDE_OBJECTIVES = [{"id":"side_001","title":"Scan relay pings","region":"LOWLANDS","quantity":1,"timeLimit":180,"reward":45,"xp":55,"risk":1,"soloAllowed":false},{"id":"side_004","title":"Transmit sealed containers","region":"ASH COAST","quantity":4,"timeLimit":360,"reward":111,"xp":109,"risk":4,"soloAllowed":true},{"id":"side_006","title":"Track distress beacons","region":"IRON QUARTER","quantity":6,"timeLimit":480,"reward":155,"xp":145,"risk":1,"soloAllowed":true},{"id":"side_009","title":"Scan relay pings","region":"LOWLANDS","quantity":3,"timeLimit":300,"reward":221,"xp":55,"risk":4,"soloAllowed":false},{"id":"side_011","title":"Secure power cells","region":"GLASS MARSH","quantity":5,"timeLimit":420,"reward":45,"xp":91,"risk":1,"soloAllowed":true},{"id":"side_014","title":"Track distress beacons","region":"IRON QUARTER","quantity":2,"timeLimit":240,"reward":111,"xp":145,"risk":4,"soloAllowed":true},{"id":"side_016","title":"Defend medical crates","region":"RED RIDGE","quantity":4,"timeLimit":360,"reward":155,"xp":181,"risk":1,"soloAllowed":true},{"id":"side_019","title":"Secure power cells","region":"GLASS MARSH","quantity":1,"timeLimit":180,"reward":221,"xp":91,"risk":4,"soloAllowed":true},{"id":"side_022","title":"Track distress beacons","region":"IRON QUARTER","quantity":4,"timeLimit":360,"reward":67,"xp":145,"risk":2,"soloAllowed":true},{"id":"side_024","title":"Defend medical crates","region":"RED RIDGE","quantity":6,"timeLimit":480,"reward":111,"xp":181,"risk":4,"soloAllowed":true},{"id":"side_027","title":"Secure power cells","region":"GLASS MARSH","quantity":3,"timeLimit":300,"reward":177,"xp":91,"risk":2,"soloAllowed":true},{"id":"side_029","title":"Disable hostile patrols","region":"OLD CITY","quantity":5,"timeLimit":420,"reward":221,"xp":127,"risk":4,"soloAllowed":false},{"id":"side_032","title":"Defend medical crates","region":"RED RIDGE","quantity":2,"timeLimit":240,"reward":67,"xp":181,"risk":2,"soloAllowed":true},{"id":"side_034","title":"Recover anomaly markers","region":"BLACK VEIL","quantity":4,"timeLimit":360,"reward":111,"xp":73,"risk":4,"soloAllowed":true},{"id":"side_037","title":"Disable hostile patrols","region":"OLD CITY","quantity":1,"timeLimit":180,"reward":177,"xp":127,"risk":2,"soloAllowed":false},{"id":"side_040","title":"Defend medical crates","region":"RED RIDGE","quantity":4,"timeLimit":360,"reward":243,"xp":181,"risk":5,"soloAllowed":true},{"id":"side_042","title":"Recover anomaly markers","region":"BLACK VEIL","quantity":6,"timeLimit":480,"reward":67,"xp":73,"risk":2,"soloAllowed":true},{"id":"side_045","title":"Disable hostile patrols","region":"OLD CITY","quantity":3,"timeLimit":300,"reward":133,"xp":127,"risk":5,"soloAllowed":false},{"id":"side_047","title":"Deliver lost field kits","region":"NORTH FIELDS","quantity":5,"timeLimit":420,"reward":177,"xp":163,"risk":2,"soloAllowed":true},{"id":"side_050","title":"Recover anomaly markers","region":"BLACK VEIL","quantity":2,"timeLimit":240,"reward":243,"xp":73,"risk":5,"soloAllowed":true},{"id":"side_052","title":"Transmit sealed containers","region":"ASH COAST","quantity":4,"timeLimit":360,"reward":67,"xp":109,"risk":2,"soloAllowed":true},{"id":"side_055","title":"Deliver lost field kits","region":"NORTH FIELDS","quantity":1,"timeLimit":180,"reward":133,"xp":163,"risk":5,"soloAllowed":true},{"id":"side_057","title":"Scan relay pings","region":"LOWLANDS","quantity":3,"timeLimit":300,"reward":177,"xp":55,"risk":2,"soloAllowed":false},{"id":"side_060","title":"Transmit sealed containers","region":"ASH COAST","quantity":6,"timeLimit":480,"reward":243,"xp":109,"risk":5,"soloAllowed":true},{"id":"side_063","title":"Deliver lost field kits","region":"NORTH FIELDS","quantity":3,"timeLimit":300,"reward":89,"xp":163,"risk":3,"soloAllowed":true},{"id":"side_065","title":"Scan relay pings","region":"LOWLANDS","quantity":5,"timeLimit":420,"reward":133,"xp":55,"risk":5,"soloAllowed":false},{"id":"side_068","title":"Transmit sealed containers","region":"ASH COAST","quantity":2,"timeLimit":240,"reward":199,"xp":109,"risk":3,"soloAllowed":true},{"id":"side_070","title":"Track distress beacons","region":"IRON QUARTER","quantity":4,"timeLimit":360,"reward":243,"xp":145,"risk":5,"soloAllowed":true},{"id":"side_073","title":"Scan relay pings","region":"LOWLANDS","quantity":1,"timeLimit":180,"reward":89,"xp":55,"risk":3,"soloAllowed":false},{"id":"side_075","title":"Secure power cells","region":"GLASS MARSH","quantity":3,"timeLimit":300,"reward":133,"xp":91,"risk":5,"soloAllowed":true},{"id":"side_078","title":"Track distress beacons","region":"IRON QUARTER","quantity":6,"timeLimit":480,"reward":199,"xp":145,"risk":3,"soloAllowed":true},{"id":"side_081","title":"Scan relay pings","region":"LOWLANDS","quantity":3,"timeLimit":300,"reward":45,"xp":55,"risk":1,"soloAllowed":false},{"id":"side_083","title":"Secure power cells","region":"GLASS MARSH","quantity":5,"timeLimit":420,"reward":89,"xp":91,"risk":3,"soloAllowed":true},{"id":"side_086","title":"Track distress beacons","region":"IRON QUARTER","quantity":2,"timeLimit":240,"reward":155,"xp":145,"risk":1,"soloAllowed":true},{"id":"side_088","title":"Defend medical crates","region":"RED RIDGE","quantity":4,"timeLimit":360,"reward":199,"xp":181,"risk":3,"soloAllowed":true},{"id":"side_091","title":"Secure power cells","region":"GLASS MARSH","quantity":1,"timeLimit":180,"reward":45,"xp":91,"risk":1,"soloAllowed":true},{"id":"side_093","title":"Disable hostile patrols","region":"OLD CITY","quantity":3,"timeLimit":300,"reward":89,"xp":127,"risk":3,"soloAllowed":false},{"id":"side_096","title":"Defend medical crates","region":"RED RIDGE","quantity":6,"timeLimit":480,"reward":155,"xp":181,"risk":1,"soloAllowed":true}];
+
+
+/* ============================================================================
+   16. OPERATOR REFERENCE
+   - !help: show commands
+   - !status: show current operative state
+   - !quest / !claim: manage active operation
+   - !contract: accept a timed contract
+   - !daily: claim the daily field allowance
+   - !party / !invite <name> / !accept / !leave: squad management
+   - !perk <1-16>: spend perk points
+   - !faction <1-4>: register faction allegiance
+   - !sell <loot_id> <quantity>: sell carried salvage
+   - !extract: begin extraction after leaving the hub
+   Mobile players receive touch buttons for status, mission, squad, extraction,
+   perks and daily rewards. Desktop players can use the corresponding hotkeys.
+
+   API LIMIT CONSIDERATIONS
+   - Script stays below 256 KB.
+   - No terrain generation or block placement is performed.
+   - Mob spawns are rate-limited and use trySpawnMob.
+   - UI buttons stay within the per-player eight-button cap.
+   - Only two status bars are used for vitals; extraction/boss bars are temporary.
+   - Scoreboard uses at most nine lines.
+   - 3D labels use lifetimeMs and are not managed by a timer.
+   - Persistent writes are throttled and player data is namespaced.
+   - No API calls are made from nested api.on registrations.
+   - The API has no real database, web requests, custom renderer, physics engine,
+     dedicated weapon animation system, or external matchmaking in this script.
+   - Features unavailable in the supplied API cannot be emulated as native systems.
+   ============================================================================ */
