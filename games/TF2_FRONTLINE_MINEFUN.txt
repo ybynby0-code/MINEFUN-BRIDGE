@@ -1,0 +1,215 @@
+/*
+TF2: MINEFUN FRONTLINE — Team FPS custom mode
+MineFun API single-script edition | Mobile-first controls
+Modes: CONTROL POINT / PAYLOAD / CTF
+Teams: RED vs BLU | 9 classes | class weapons & abilities
+NOTE: Damage is server-side proximity/hitscan approximation using player positions;
+the MineFun API does not expose a confirmed projectile/raycast contract in this script.
+*/
+const TF={
+ name:"FRONTLINE", phase:"waiting", mode:"CONTROL", time:300, tick:0,
+ teams:{RED:{},BLU:{}}, classes:{}, score:{RED:0,BLU:0},
+ points:{A:0,B:0}, owner:{A:"",B:""}, payload:0, flag:{RED:"home",BLU:"home"},
+ cd:{}, stats:{}, spawn:{RED:{x:-22,y:21,z:0},BLU:{x:22,y:21,z:0}},
+ arena:{minX:-32,maxX:32,minZ:-22,maxZ:22,y:20},
+};
+const TF_CLASSES={
+ scout:{hp:125,speed:7.2,jump:9,range:13,damage:18,rate:420,weapon:"SCATTERGUN",ability:"BONK",desc:"빠른 이동·근거리 산탄"},
+ soldier:{hp:200,speed:4.7,jump:8,range:24,damage:32,rate:900,weapon:"ROCKET LAUNCHER",ability:"ROCKET JUMP",desc:"로켓 직격·폭발"},
+ pyro:{hp:175,speed:5.1,jump:8,range:8,damage:8,rate:180,weapon:"FLAMETHROWER",ability:"AIRBLAST",desc:"근거리 화염 지속 공격"},
+ demoman:{hp:175,speed:5.0,jump:8,range:22,damage:38,rate:1000,weapon:"GRENADE LAUNCHER",ability:"STICKY TRAP",desc:"폭발물·지역 장악"},
+ heavy:{hp:300,speed:3.6,jump:7,range:18,damage:12,rate:140,weapon:"MINIGUN",ability:"FOCUS FIRE",desc:"높은 체력·연속 사격"},
+ engineer:{hp:125,speed:5.0,jump:8,range:17,damage:20,rate:650,weapon:"SHOTGUN",ability:"SENTRY",desc:"센트리 설치·방어"},
+ medic:{hp:150,speed:5.5,jump:8,range:14,damage:12,rate:500,weapon:"SYRINGE GUN",ability:"MEDIGUN",desc:"아군 치료·우버"},
+ sniper:{hp:125,speed:4.8,jump:8,range:34,damage:75,rate:1500,weapon:"SNIPER RIFLE",ability:"ZOOM",desc:"장거리 고위력 사격"},
+ spy:{hp:125,speed:5.8,jump:8,range:3.2,damage:90,rate:900,weapon:"REVOLVER / KNIFE",ability:"CLOAK",desc:"은신·후방 기습"}
+};
+const TF_NAMES=Object.keys(TF_CLASSES);
+const TF_MATS={floor:466,wall:473,red:417,blue:731,accent:580};
+function tfNow(){return Date.now();}
+function tfRand(n){return Math.floor(Math.random()*n);}
+function tfSay(s){try{api.chat.sendMessage(api.MessageType.YELLOW,"[FRONTLINE] "+String(s).slice(0,240));}catch(e){}}
+function tfMsg(p,s){try{p.sendMessage(api.MessageType.GREEN,"[FRONTLINE] "+s);}catch(e){}}
+function tfAlive(p){try{return p.isAlive();}catch(e){return true;}}
+function tfTeam(p){return TF.teams.RED[p.id]?"RED":TF.teams.BLU[p.id]?"BLU":"";}
+function tfClass(p){return TF.classes[p.id]||"soldier";}
+function tfStat(p){if(!TF.stats[p.id])TF.stats[p.id]={kills:0,deaths:0,damage:0,heals:0,captures:0};return TF.stats[p.id];}
+function tfSet(p,id,text,pos,key){try{p.ui.setButton({id,text,position:pos,key});}catch(e){}}
+function tfUI(p){
+ tfSet(p,"tf_primary","FIRE","action1","F");tfSet(p,"tf_secondary","ALT","action2","G");
+ tfSet(p,"tf_ability","ABILITY","action3","H");tfSet(p,"tf_reload","RELOAD","top1","R");
+ tfSet(p,"tf_class","CLASS","top2","C");tfSet(p,"tf_status","STATUS","top3","V");
+ try{p.ui.setBar({id:"tf_hp",value:1,text:"FRONTLINE · "+tfTeam(p)+" · "+tfClass(p).toUpperCase(),color:tfTeam(p)==="RED"?"#FF5555":"#5599FF"});}catch(e){}
+}
+function tfMove(p,x,y,z){try{p.setPosition(x,y,z);}catch(e){}}
+function tfSpawn(p){
+ const t=tfTeam(p)||"RED",s=TF_CLASSES[tfClass(p)];
+ try{p.setHealth(s.hp);p.setMoveSpeed(s.speed);p.setJumpSpeed(s.jump);p.setGravity(20);p.setCanBreak(false);p.setCanPlace(false);p.setKeepInventory(true);p.clearStatusEffects();p.setSpectator(false);p.setGameMode("survival");}catch(e){}
+ tfMove(p,TF.spawn[t].x,21,TF.spawn[t].z+tfRand(9)-4);tfUI(p);
+}
+function tfBuild(){
+ const y=20;
+ api.fillBlocks({x:-34,y,z:-24},{x:34,y,z:24},TF_MATS.floor);
+ api.fillBlocks({x:-34,y:y+1,z:-24},{x:34,y:y+5,z:-24},TF_MATS.wall);
+ api.fillBlocks({x:-34,y:y+1,z:24},{x:34,y:y+5,z:24},TF_MATS.wall);
+ api.fillBlocks({x:-34,y:y+1,z:-24},{x:-34,y:y+5,z:24},TF_MATS.wall);
+ api.fillBlocks({x:34,y:y+1,z:-24},{x:34,y:y+5,z:24},TF_MATS.wall);
+ // central lanes, cover, raised platforms
+ for(let x=-25;x<=25;x+=10){
+  api.fillBlocks({x,y:y+1,z:-13},{x:x+2,y:y+3,z:-9},TF_MATS.accent);
+  api.fillBlocks({x:x-2,y:y+1,z:9},{x:x,y:y+3,z:13},TF_MATS.accent);
+ }
+ api.fillBlocks({x:-4,y:y+1,z:-3},{x:4,y:y+4,z:3},TF_MATS.wall);
+ api.fillBlocks({x:-30,y:y+1,z:-5},{x:-27,y:y+3,z:5},TF_MATS.red);
+ api.fillBlocks({x:27,y:y+1,z:-5},{x:30,y:y+3,z:5},TF_MATS.blue);
+ api.fillBlocks({x:-3,y:y+1,z:-20},{x:3,y:y+2,z:-17},TF_MATS.accent);
+ api.fillBlocks({x:-3,y:y+1,z:17},{x:3,y:y+2,z:20},TF_MATS.accent);
+}
+function tfAssign(p,t){
+ delete TF.teams.RED[p.id];delete TF.teams.BLU[p.id];TF.teams[t][p.id]=true;
+ if(!TF.classes[p.id])TF.classes[p.id]="soldier";
+ tfSpawn(p);tfMsg(p,"팀 "+t+" 배정 · CLASS 명령으로 병과 선택");
+}
+function tfJoin(p){
+ if(tfTeam(p))return;
+ const r=Object.keys(TF.teams.RED).length,b=Object.keys(TF.teams.BLU).length;
+ tfAssign(p,r<=b?"RED":"BLU");
+}
+function tfCooldown(p,k,ms){const key=p.id+":"+k,n=tfNow();if(TF.cd[key]&&n-TF.cd[key]<ms)return false;TF.cd[key]=n;return true;}
+function tfNearest(p,maxRange,enemyOnly){
+ const team=tfTeam(p),a=p.position;let best=null,bd=maxRange;
+ for(const [,q] of api.players){
+  if(q.id===p.id||!tfAlive(q)||!tfTeam(q))continue;
+  if(enemyOnly&&tfTeam(q)===team)continue;
+  const b=q.position,dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z,d=Math.sqrt(dx*dx+dy*dy+dz*dz);
+  if(d<bd){bd=d;best=q;}
+ }
+ return best?{p:best,d:bd}:null;
+}
+function tfDamage(attacker,target,amount,kind){
+ if(!target||!tfAlive(target))return;
+ const team=tfTeam(attacker);if(tfTeam(target)===team)return;
+ let dmg=amount;
+ const cl=tfClass(target);
+ if(cl==="heavy")dmg*=0.88;
+ if(cl==="spy"&&TF.cd[target.id+":cloak"]&&tfNow()-TF.cd[target.id+":cloak"]<4500)dmg*=0.55;
+ try{target.setHealth(Math.max(0,target.getHealth()-dmg));}catch(e){try{target.applyStatusEffect(api.StatusEffect.POISON,900,1);}catch(e2){}}
+ tfStat(attacker).damage+=dmg;
+ try{target.setActionBar("-"+Math.round(dmg)+" HP · "+kind,900);}catch(e){}
+ try{attacker.playSound("random/orb",0.25);}catch(e){}
+ if(target.getHealth&&target.getHealth()<=0)tfKill(attacker,target);
+}
+function tfKill(killer,victim){
+ if(TF.cd[victim.id+":dead"]&&tfNow()-TF.cd[victim.id+":dead"]<1000)return;
+ TF.cd[victim.id+":dead"]=tfNow();tfStat(killer).kills++;tfStat(victim).deaths++;
+ TF.score[tfTeam(killer)]+=1;
+ try{api.ui.addKillfeedLine({killer:killer.name,victim:victim.name,color:tfTeam(killer)==="RED"?"#FF5555":"#5599FF"});}catch(e){}
+ try{victim.setHealth(0);}catch(e){}
+ victim.setTimeout(()=>{if(api.players.has(victim.id)){tfSpawn(victim);tfMsg(victim,"리스폰 완료");}},5000);
+ tfSay(killer.name+" eliminated "+victim.name+" · "+TF.score.RED+" : "+TF.score.BLU);
+}
+function tfFire(p,alt){
+ const c=tfClass(p),s=TF_CLASSES[c],rate=alt?Math.max(700,s.rate):s.rate;
+ if(!tfCooldown(p,alt?"alt":"fire",rate))return;
+ let range=s.range,damage=s.damage,kind=s.weapon;
+ if(alt){range=c==="spy"?3.2:Math.min(12,s.range);damage=c==="spy"?90:Math.round(s.damage*1.45);kind="SECONDARY";}
+ if(c==="sniper"&&!alt){damage=75;range=34;}
+ if(c==="scout"&&!alt){range=13;damage=18;}
+ if(c==="pyro"&&!alt){range=8;damage=8;}
+ if(c==="heavy"&&!alt){range=18;damage=12;}
+ const hit=tfNearest(p,range,true);
+ if(hit){
+  let actual=damage;
+  if(c==="sniper"&&!alt)actual=75;
+  if(c==="spy"&&alt)actual=90;
+  if(c==="soldier"||c==="demoman")actual+=8;
+  tfDamage(p,hit.p,actual,kind);
+  if(c==="pyro")try{hit.p.applyStatusEffect(api.StatusEffect.POISON,1800,1);}catch(e){}
+  if(c==="demoman")try{hit.p.applyImpulse(0,0.35,0);}catch(e){}
+ }else{try{p.setActionBar(kind+" · NO TARGET",500);}catch(e){}}
+}
+function tfAbility(p){
+ const c=tfClass(p),t=tfTeam(p);if(!tfCooldown(p,"ability",c==="medic"?12000:15000)){tfMsg(p,"능력 재사용 대기 중");return;}
+ if(c==="scout"){try{p.applyStatusEffect(api.StatusEffect.SPEED,4500,2);p.applyStatusEffect(api.StatusEffect.DAMAGE_RESISTANCE,2500,1);}catch(e){}}
+ else if(c==="soldier"){try{p.applyImpulse(0,1.8,0);p.playSound("random/explode",0.7);}catch(e){}}
+ else if(c==="pyro"){const h=tfNearest(p,9,true);if(h){try{h.p.applyImpulse(0,1.1,0);}catch(e){}tfDamage(p,h.p,25,"AIRBLAST");}}
+ else if(c==="demoman"){const h=tfNearest(p,10,true);if(h)tfDamage(p,h.p,55,"STICKY");else tfMsg(p,"점착 폭탄 설치 위치에 적이 없음");}
+ else if(c==="heavy"){const h=tfNearest(p,16,true);if(h)tfDamage(p,h.p,45,"FOCUS FIRE");try{p.applyStatusEffect(api.StatusEffect.DAMAGE_RESISTANCE,3500,2);}catch(e){}}
+ else if(c==="engineer"){TF.sentry=TF.sentry||{};TF.sentry[p.id]={x:p.position.x,y:p.position.y,z:p.position.z,team:t,until:tfNow()+18000};tfMsg(p,"센트리 설치 · 18초");try{api.createText3D({text:"SENTRY",position:p.position,color:t==="RED"?"#FF5555":"#5599FF",fontSize:1.2,billboard:true,lifetimeMs:18000});}catch(e){}}
+ else if(c==="medic"){let ally=null,bd=999;for(const [,q] of api.players){if(q.id!==p.id&&tfTeam(q)===t){const d=Math.sqrt((q.position.x-p.position.x)**2+(q.position.y-p.position.y)**2+(q.position.z-p.position.z)**2);if(d<12&&d<bd){bd=d;ally=q;}}}if(ally){try{ally.setHealth(Math.min(ally.getMaxHealth(),ally.getHealth()+65));}catch(e){}tfStat(p).heals+=65;tfMsg(p,"아군 치료 +65");}else{try{p.setHealth(Math.min(TF_CLASSES.medic.hp,p.getHealth()+35));}catch(e){}}}
+ else if(c==="sniper"){try{p.applyStatusEffect(api.StatusEffect.SLOWNESS,2500,1);}catch(e){}tfMsg(p,"조준 집중 · 다음 사격 강화");TF.cd[p.id+":scope"]=tfNow();}
+ else if(c==="spy"){try{p.applyStatusEffect(api.StatusEffect.INVISIBILITY,4500,1);}catch(e){}tf.cd[p.id+":cloak"]=tfNow();tfMsg(p,"은신 활성화 · 4.5초");}
+ try{p.ui.startCooldown("tf_ability",c==="medic"?12000:15000);}catch(e){}
+}
+function tfSelect(p,name){
+ const n=String(name||"").toLowerCase(),map={스카웃:"scout",scout:"scout",솔저:"soldier",soldier:"soldier",파이로:"pyro",pyro:"pyro",데모맨:"demoman",demoman:"demoman",헤비:"heavy",heavy:"heavy",엔지니어:"engineer",engineer:"engineer",메딕:"medic",medic:"medic",스나이퍼:"sniper",sniper:"sniper",스파이:"spy",spy:"spy"};
+ if(!map[n]){tfMsg(p,"병과: "+TF_NAMES.join(", "));return;}
+ TF.classes[p.id]=map[n];tfSpawn(p);tfMsg(p,map[n].toUpperCase()+" 선택 · "+TF_CLASSES[map[n]].weapon);
+}
+function tfCaptureTick(){
+ const zones=[{id:"A",x:0,z:0},{id:"B",x:0,z:-15}];
+ for(const z of zones){
+  let r=0,b=0;
+  for(const [,p] of api.players){if(!tfAlive(p)||!tfTeam(p))continue;const a=p.position;if(Math.abs(a.x-z.x)<6&&Math.abs(a.z-z.z)<6){if(tfTeam(p)==="RED")r++;else b++;}}
+  if(r>b&&r>0)TF.points[z.id]=Math.min(100,TF.points[z.id]+Math.min(5,r-b));
+  else if(b>r&&b>0)TF.points[z.id]=Math.max(-100,TF.points[z.id]-Math.min(5,b-r));
+  if(TF.points[z.id]>=100&&TF.owner[z.id]!=="RED"){TF.owner[z.id]="RED";TF.score.RED+=3;tfSay("RED captured point "+z.id);}
+  if(TF.points[z.id]<=-100&&TF.owner[z.id]!=="BLU"){TF.owner[z.id]="BLU";TF.score.BLU+=3;tfSay("BLU captured point "+z.id);}
+ }
+}
+function tfSentryTick(){
+ if(!TF.sentry)return;
+ for(const id of Object.keys(TF.sentry)){const s=TF.sentry[id];if(tfNow()>s.until){delete TF.sentry[id];continue;}
+  let target=null,bd=12;for(const [,p] of api.players){if(tfTeam(p)===s.team||!tfTeam(p)||!tfAlive(p))continue;const d=Math.sqrt((p.position.x-s.x)**2+(p.position.y-s.y)**2+(p.position.z-s.z)**2);if(d<bd){bd=d;target=p;}}
+  if(target&&tfCooldown({id},"sentry_"+id,1300)){try{target.setHealth(Math.max(0,target.getHealth()-10));target.setActionBar("SENTRY -10",500);}catch(e){}}
+ }
+}
+function tfBoard(){
+ try{api.scoreboard.setTitle("TF2 · FRONTLINE");api.scoreboard.setLine(0,"RED  "+TF.score.RED);api.scoreboard.setLine(1,"BLU  "+TF.score.BLU);api.scoreboard.setLine(2,"MODE "+TF.mode);api.scoreboard.setLine(3,"TIME "+TF.time+"s");api.scoreboard.setLine(4,"POINT A "+TF.points.A);api.scoreboard.setLine(5,"POINT B "+TF.points.B);api.scoreboard.setLine(6,"PLAYERS "+api.players.size);}catch(e){}
+}
+function tfStart(){
+ if(TF.phase==="match")return;TF.phase="match";TF.time=300;TF.score.RED=0;TF.score.BLU=0;TF.points.A=0;TF.points.B=0;TF.owner.A="";TF.owner.B="";
+ for(const [,p] of api.players){tfJoin(p);tfSpawn(p);}
+ tfSay("MATCH START · "+TF.mode+" · RED vs BLU");
+}
+function tfCommand(p,m){
+ const a=String(m||"").trim().split(/\s+/),cmd=a[0].toLowerCase();
+ if(cmd==="!class"||cmd==="!병과"||cmd==="!클래스"){tfSelect(p,a[1]||"");return true;}
+ if(cmd==="!team"){const t=(a[1]||"").toUpperCase();if(t==="RED"||t==="BLU")tfAssign(p,t);return true;}
+ if(cmd==="!mode"){const v=(a[1]||"").toUpperCase();if(["CONTROL","PAYLOAD","CTF"].includes(v)){TF.mode=v;tfSay("모드 변경: "+v);}return true;}
+ if(cmd==="!start"){tfStart();return true;}
+ if(cmd==="!help"){tfMsg(p,"!class scout|soldier|pyro|demoman|heavy|engineer|medic|sniper|spy · !team red|blu · !start");return true;}
+ return false;
+}
+function tfButton(p,id){
+ if(id==="tf_primary")tfFire(p,false);
+ else if(id==="tf_secondary")tfFire(p,true);
+ else if(id==="tf_ability")tfAbility(p);
+ else if(id==="tf_reload")tfMsg(p,"탄약은 자동 재충전 방식입니다.");
+ else if(id==="tf_class")tfMsg(p,"채팅에 !class scout / soldier / pyro / demoman / heavy / engineer / medic / sniper / spy 입력");
+ else if(id==="tf_status"){const s=tfStat(p);tfMsg(p,"K "+s.kills+" · D "+s.deaths+" · DMG "+Math.floor(s.damage)+" · HEAL "+s.heals);}
+}
+function tfTick(){
+ if(TF.phase!=="match")return;
+ TF.tick++;
+ if(TF.tick%20===0){TF.time--;tfCaptureTick();tfSentryTick();tfBoard();
+  if(TF.mode==="PAYLOAD"){let red=0,blu=0;for(const [,p] of api.players){if(!tfAlive(p))continue;if(Math.abs(p.position.x)<5&&Math.abs(p.position.z)<5){if(tfTeam(p)==="RED")red++;if(tfTeam(p)==="BLU")blu++;}}if(red>blu)TF.payload=Math.min(100,TF.payload+2);else if(blu>red)TF.payload=Math.max(0,TF.payload-1);if(TF.payload>=100){TF.score.RED+=10;tfSay("RED payload delivered!");TF.payload=0;}}
+  if(TF.score.RED>=30||TF.score.BLU>=30||TF.time<=0){TF.phase="waiting";const w=TF.score.RED===TF.score.BLU?"DRAW":TF.score.RED>TF.score.BLU?"RED":"BLU";tfSay("MATCH END · WINNER "+w+" · "+TF.score.RED+" : "+TF.score.BLU);for(const [,p] of api.players)try{p.sendTitle("MATCH END",w+" · "+TF.score.RED+" : "+TF.score.BLU);}catch(e){}}
+ }
+}
+function tfInstall(){
+ tfBuild();
+ for(const [,p] of api.players)tfJoin(p);
+ api.on("join",tfJoin);
+ api.on("leave",p=>{delete TF.teams.RED[p.id];delete TF.teams.BLU[p.id];delete TF.classes[p.id];});
+ api.on("buttonClick",(p,id)=>tfButton(p,id));
+ api.on("chat",(p,m)=>tfCommand(p,m));
+ api.on("tick",tfTick);
+ api.on("playerDeath",(p,killer)=>{if(killer&&tfTeam(killer)!==tfTeam(p))tfKill(killer,p);});
+ api.on("playerRespawn",p=>{if(tfTeam(p))tfSpawn(p);});
+ api.on("placeBlock",(p,c,id,cancel)=>cancel());
+ api.on("breakBlock",(p,c,cancel)=>cancel());
+ api.setInterval(()=>{for(const [,p] of api.players){if(!tfTeam(p))tfJoin(p);if(TF.phase==="match"&&tfAlive(p)&&tfClass(p)==="medic"){const h=tfNearest(p,7,false);if(h&&tfTeam(h.p)===tfTeam(p))try{h.p.setHealth(Math.min(h.p.getMaxHealth(),h.p.getHealth()+2));}catch(e){}}}},1000);
+ tfSay("맵·병과 9종·팀 배정·모바일 버튼 로드 완료. !start 로 경기 시작, !help 로 명령 확인.");
+}
+tfInstall();
